@@ -33,14 +33,19 @@ st.title("AeroLink")
 st.caption("Terrain- and weather-aware LEO connectivity planning")
 
 DEMOS = {
-    "Highland clinic example": (27.7172, 85.3240),
-    "Flat agricultural plain": (41.8781, -93.0977),
-    "Coastal response base": (14.5995, 120.9842),
-    "Custom coordinates": (27.7172, 85.3240),
+    "Addis Ababa, Ethiopia": (8.9806, 38.7578),
+    "Bahir Dar, Ethiopia": (11.5942, 37.3907),
+    "Gondar, Ethiopia": (12.6030, 37.4521),
+    "Mekelle, Ethiopia": (13.4967, 39.4753),
+    "Hawassa, Ethiopia": (7.0621, 38.4762),
+    "Dire Dawa, Ethiopia": (9.6009, 41.8501),
+    "Custom coordinates": (8.9806, 38.7578),
 }
 
 
 def set_demo_coordinates() -> None:
+    if st.session_state.demo_location == "Custom coordinates":
+        return
     latitude, longitude = DEMOS[st.session_state.demo_location]
     st.session_state.latitude = latitude
     st.session_state.longitude = longitude
@@ -48,10 +53,10 @@ def set_demo_coordinates() -> None:
 
 if "latitude" not in st.session_state:
     st.session_state.latitude, st.session_state.longitude = DEMOS[
-        "Highland clinic example"
+        "Addis Ababa, Ethiopia"
     ]
 if "demo_location" not in st.session_state:
-    st.session_state.demo_location = "Highland clinic example"
+    st.session_state.demo_location = "Addis Ababa, Ethiopia"
 if "last_applied_map_click" not in st.session_state:
     st.session_state.last_applied_map_click = None
 

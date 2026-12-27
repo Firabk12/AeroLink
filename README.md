@@ -40,7 +40,8 @@ and elevation APIs; an internet connection is required.
 
 Use the site map in the sidebar to click a location; its coordinates populate
 the latitude and longitude fields. You can still select an example or type
-coordinates directly.
+coordinates directly. The dashboard opens over Ethiopia with presets for
+Addis Ababa, Bahir Dar, Gondar, Mekelle, Hawassa, and Dire Dawa.
 
 ## What the current score means
 
