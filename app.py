@@ -22,6 +22,7 @@ from aerolink.model import (
     resilience_score,
     terrain_risk_score,
 )
+from aerolink.orbital import fetch_starlink_tle, predict_starlink_visibility
 
 
 st.set_page_config(page_title="AeroLink", layout="wide")
@@ -78,6 +79,32 @@ def cached_terrain(lat: float, lon: float, name: str) -> dict:
     return fetch_terrain_profiles(terrain_candidates(Site(name, lat, lon)))
 
 
+@st.cache_data(ttl=10800, show_spinner=False)
+def cached_tle_catalog() -> dict:
+    return fetch_starlink_tle()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_orbital_visibility(
+    lat: float,
+    lon: float,
+    elevation_m: float,
+    azimuths: list[float],
+    horizons: list[float],
+    tle_text: str,
+    start_utc: str,
+) -> dict:
+    return predict_starlink_visibility(
+        lat,
+        lon,
+        elevation_m,
+        azimuths,
+        horizons,
+        tle_text=tle_text,
+        start_time=datetime.fromisoformat(start_utc),
+    )
+
+
 site = Site(site_name.strip() or "Planning site", latitude, longitude)
 try:
     with st.spinner("Loading live weather and terrain data..."):
@@ -89,6 +116,29 @@ except DataUnavailableError as exc:
     st.stop()
 
 center_profile = profiles["Center"]
+orbital = None
+orbital_error = None
+now_utc = datetime.now(timezone.utc)
+orbital_start = now_utc.replace(
+    minute=(now_utc.minute // 5) * 5,
+    second=0,
+    microsecond=0,
+)
+try:
+    with st.spinner("Propagating Starlink orbits and masking terrain..."):
+        tle_catalog = cached_tle_catalog()
+        orbital = cached_orbital_visibility(
+            site.latitude,
+            site.longitude,
+            float(center_profile["site_elevation_m"]),
+            center_profile["azimuths"],
+            center_profile["horizon_angles_deg"],
+            tle_catalog["text"],
+            orbital_start.isoformat(),
+        )
+except DataUnavailableError as exc:
+    orbital_error = str(exc)
+
 terrain_risk = terrain_risk_score(center_profile["horizon_angles_deg"])
 hourly = forecast["hourly"]
 generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -98,7 +148,23 @@ for index, forecast_time in enumerate(hourly["time"]):
         float(hourly["precipitation"][index] or 0.0),
         float(hourly["cloud_cover"][index] or 0.0),
     )
-    score = resilience_score(terrain_risk, weather_risk)
+    forecast_hour = pd.to_datetime(forecast_time, utc=True).floor("h")
+    orbit_hour = None
+    if orbital:
+        orbit_hour = next(
+            (
+                item
+                for item in orbital["hourly"]
+                if pd.Timestamp(item["time_utc"]) == forecast_hour
+            ),
+            None,
+        )
+    coverage_gap_risk = (
+        orbit_hour["coverage_gap_risk"]
+        if orbit_hour
+        else COVERAGE_GAP_PLACEHOLDER
+    )
+    score = resilience_score(terrain_risk, weather_risk, coverage_gap_risk)
     rows.append(
         {
             "time_utc": forecast_time,
@@ -106,7 +172,10 @@ for index, forecast_time in enumerate(hourly["time"]):
             "cloud_cover_pct": float(hourly["cloud_cover"][index] or 0.0),
             "terrain_risk": terrain_risk,
             "weather_risk": weather_risk,
-            "coverage_gap_risk": COVERAGE_GAP_PLACEHOLDER,
+            "coverage_gap_risk": coverage_gap_risk,
+            "visible_satellites_mean": (
+                orbit_hour["mean_visible_satellites"] if orbit_hour else None
+            ),
             "resilience_score": score,
             "risk_level": classify_resilience(score),
         }
@@ -124,10 +193,21 @@ if next_24h.empty:
 current = next_24h.iloc[0]
 
 st.warning(
-    "Early planning estimate only: live orbital passes are not yet modeled. "
-    "The coverage-gap component is held at 50/100 (neutral placeholder); "
-    "this dashboard does not guarantee satellite availability."
+    "Planning estimate only—not a guarantee of satellite availability. "
+    "Passes use current two-line elements, five-minute samples, a 25° minimum "
+    "elevation and the sampled terrain horizon."
 )
+if orbital_error:
+    st.warning(
+        f"Orbital prediction is unavailable, so the coverage-gap component "
+        f"uses the neutral 50/100 placeholder: {orbital_error}"
+    )
+elif orbital:
+    st.caption(
+        f"Propagated {orbital['catalog_satellite_count']:,} Starlink TLEs · "
+        f"TLE fetched {tle_catalog['fetched_at_utc']} · "
+        f"{orbital['sample_interval_minutes']}-minute sampling."
+    )
 
 metric_columns = st.columns(4)
 metric_columns[0].metric(
@@ -137,7 +217,15 @@ metric_columns[0].metric(
 )
 metric_columns[1].metric("Terrain risk", f"{terrain_risk:.0f}/100")
 metric_columns[2].metric("Weather risk now", f"{current['weather_risk']:.0f}/100")
-metric_columns[3].metric("Coverage-gap risk", "50/100", "orbital model pending")
+metric_columns[3].metric(
+    "Coverage-gap risk",
+    f"{current['coverage_gap_risk']:.0f}/100",
+    (
+        f"{current['visible_satellites_mean']:.2f} mean visible"
+        if current["visible_satellites_mean"] is not None
+        else "neutral placeholder"
+    ),
+)
 
 st.subheader("Site overview")
 overview_col, radar_col = st.columns([1, 1])
@@ -188,6 +276,11 @@ if not severe_hours.empty:
         timestamp.strftime("%H:%M UTC") for timestamp in severe_hours["time_utc"]
     )
     st.warning(f"Severe-risk forecast hours: {severe_times}")
+if orbital:
+    st.caption(
+        "The next 24 hours use terrain-masked orbital samples. Beyond the "
+        "orbital window, coverage-gap risk remains at the neutral placeholder."
+    )
 
 timeline_col, week_col = st.columns([1, 1])
 with timeline_col:
@@ -247,6 +340,20 @@ st.info(
     "it does not account for property boundaries, obstructions, or orbital passes."
 )
 
+if orbital:
+    st.subheader("Terrain-visible Starlink passes")
+    pass_table = pd.DataFrame(orbital["passes"])
+    if pass_table.empty:
+        st.info("No passes above the terrain horizon and 25° minimum were found in this window.")
+    else:
+        pass_table["start_utc"] = pd.to_datetime(pass_table["start_utc"], utc=True)
+        pass_table["end_utc"] = pd.to_datetime(pass_table["end_utc"], utc=True)
+        st.dataframe(
+            pass_table.sort_values("start_utc").head(20),
+            hide_index=True,
+            use_container_width=True,
+        )
+
 st.subheader("Export")
 export = predictions.copy()
 export.insert(0, "site_name", site.name)
@@ -254,7 +361,8 @@ export.insert(1, "latitude", latitude)
 export.insert(2, "longitude", longitude)
 export.insert(3, "generated_at_utc", generated_at)
 export["model_assumptions"] = (
-    "coverage gap fixed at 50/100; weather attenuation is a Ka-inspired heuristic; "
+    "next 24h coverage gap uses five-minute terrain-masked Starlink TLE samples; "
+    "later coverage gap uses neutral 50/100; weather attenuation is a heuristic; "
     "terrain uses 12 azimuths at 250m, 750m, 1500m"
 )
 st.download_button(

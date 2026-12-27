@@ -4,7 +4,8 @@ A terrain- and weather-aware LEO connectivity risk simulator for clinics and
 disaster-response sites. This repository currently contains the first runnable
 dashboard milestone: live Open-Meteo elevation and weather data, an obstruction
 profile, four nearby placement comparisons, a seven-day risk timeline, and CSV
-export.
+export. It also retrieves Starlink TLEs from CelesTrak and calculates
+terrain-masked visibility for the next 24 hours with Skyfield.
 
 ## Run it locally
 
@@ -41,10 +42,17 @@ and elevation APIs; an internet connection is required.
 
 The dashboard combines terrain risk, weather risk, and coverage-gap risk using
 the requested weights: `0.55`, `0.35`, and `0.10`. Weather and elevation are
-fetched live. **Orbital pass prediction is not implemented yet**, so the app
-uses a clearly disclosed neutral coverage-gap assumption of 50/100. Treat the
-result as an early planning estimate, not a prediction or guarantee of
-satellite availability.
+fetched live. Current Starlink general-perturbations TLEs are fetched from
+CelesTrak and propagated in Skyfield at five-minute intervals for the next 24
+hours. A sample counts as visible only when it clears both the 25-degree
+minimum operating elevation and the sampled terrain horizon. The hourly
+coverage-gap component is the fraction of samples without any visible
+satellite. Beyond the 24-hour orbital window, that component remains the
+clearly disclosed neutral assumption of 50/100.
+
+This is a planning estimate, not a prediction or guarantee of satellite
+availability. TLE uncertainty, antenna performance, network scheduling,
+buildings, and local obstructions are not modeled.
 
 Terrain is sampled in 12 directions at three distances, and the horizon chart
 shows the maximum sampled obstruction angle per direction. Placement
@@ -53,16 +61,17 @@ Weather impact is a transparent heuristic based on forecast precipitation and
 cloud cover, not a calibrated Ku/Ka link budget.
 
 The CSV includes hourly forecast values, score components, coordinate,
-generation time, and the current model assumptions. Data are cached in memory
-for 30 minutes while the Streamlit process is running.
+generation time, and the current model assumptions. Weather forecasts are
+cached in memory for 30 minutes, terrain for 24 hours, and TLE catalogs for
+three hours while the Streamlit process is running.
 
 ## Next milestones
 
-1. Add cached CelesTrak TLE retrieval and Skyfield pass prediction.
-2. Mask passes against sampled terrain and calculate real coverage-gap risk.
-3. Improve weather attenuation and placement comparison with pass-specific
+1. Extend orbital propagation to all seven forecast days and cache inputs in
+   SQLite.
+2. Improve weather attenuation and placement comparison with pass-specific
    slant paths.
-4. Add PDF reports, durable SQLite input caching, and deployment guidance.
+3. Add PDF reports and deployment guidance.
 
 ## Tests
 
