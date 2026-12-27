@@ -6,6 +6,7 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from io import StringIO
 from math import floor, isfinite
 from pathlib import Path
@@ -14,6 +15,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 import requests
+import pandas as pd
+from pyarrow import ArrowException
 from skyfield.api import EarthSatellite, load, wgs84
 
 from aerolink.data import DataUnavailableError
@@ -21,6 +24,10 @@ from aerolink.model import MIN_OPERATING_ELEVATION_DEG
 
 
 STARLINK_TLE_URL = "https://celestrak.org/NORAD/elements/gp.php"
+STARLINK_PARQUET_URL = (
+    "https://huggingface.co/datasets/juliensimon/starlink-tle-latest/"
+    "resolve/main/data/starlink.parquet?download=true"
+)
 TLE_REQUEST_TIMEOUT_SECONDS = 30
 TLE_REFRESH_INTERVAL = timedelta(hours=2)
 MAX_CACHED_TLE_AGE = timedelta(days=5)
@@ -110,7 +117,23 @@ def _download_tle(url: str, *, celestrak: bool) -> str:
     except requests.RequestException as exc:
         raise DataUnavailableError(f"Starlink orbital data unavailable from {url}: {exc}") from exc
 
-    text = response.text.strip()
+    if urlparse(url).path.lower().endswith(".parquet"):
+        try:
+            frame = pd.read_parquet(BytesIO(response.content), columns=["name", "line1", "line2"])
+            if frame.empty or frame[["name", "line1", "line2"]].isna().any().any():
+                raise ValueError("Parquet catalog is empty or has missing TLE fields.")
+            text = "\n".join(
+                f"{name}\n{line1}\n{line2}"
+                for name, line1, line2 in frame[["name", "line1", "line2"]].itertuples(
+                    index=False, name=None
+                )
+            )
+        except (ArrowException, ImportError, OSError, ValueError, TypeError) as exc:
+            raise DataUnavailableError(
+                f"Could not read Starlink Parquet catalog from {url}: {exc}"
+            ) from exc
+    else:
+        text = response.text.strip()
     try:
         parse_tle_catalog(text)
     except DataUnavailableError as exc:
@@ -129,8 +152,8 @@ def fetch_starlink_tle(
 ) -> dict[str, str]:
     """Reuse a validated local catalog and refresh CelesTrak at most every two hours.
 
-    A recent valid cache is returned when refresh is rate-limited or unavailable.
-    An optional operator-configured mirror can be used when no usable cache exists.
+    The Hugging Face Parquet mirror is primary; CelesTrak is the fallback source.
+    A recent valid cache is returned when both sources fail.
     """
     current_time = now or datetime.now(timezone.utc)
     if current_time.tzinfo is None:
@@ -166,48 +189,54 @@ def fetch_starlink_tle(
                     f"{refresh_state['error']} (refresh is throttled for two hours after each attempt)"
                 )
 
-        refresh_error = ""
+        refresh_errors: list[str] = []
         downloaded: dict[str, str] | None = None
-        try:
-            text = _download_tle(STARLINK_TLE_URL, celestrak=True)
-            downloaded = {
-                "text": text,
-                "fetched_at_utc": current_time.replace(microsecond=0).isoformat(),
-                "source": "CelesTrak",
-            }
-        except DataUnavailableError as exc:
-            refresh_error = str(exc)
+        mirror_url = os.environ.get(TLE_MIRROR_URL_ENV, STARLINK_PARQUET_URL).strip()
+        parsed_url = urlparse(mirror_url)
+        if parsed_url.scheme != "https" or not parsed_url.netloc:
+            refresh_errors.append("Configured TLE mirror must be a direct HTTPS URL.")
+        else:
+            try:
+                text = _download_tle(mirror_url, celestrak=False)
+                downloaded = {
+                    "text": text,
+                    "fetched_at_utc": current_time.replace(microsecond=0).isoformat(),
+                    "source": mirror_url,
+                }
+            except DataUnavailableError as exc:
+                refresh_errors.append(str(exc))
 
-        if downloaded is None and cached and cache_age is not None and cache_age <= max_cached_age:
-            refresh_state = {
-                "last_attempt_utc": current_time.replace(microsecond=0).isoformat(),
-                "error": refresh_error,
-            }
-            _atomic_write_json(path.with_name(f"{path.name}.state"), refresh_state)
+        if downloaded is None:
+            try:
+                text = _download_tle(STARLINK_TLE_URL, celestrak=True)
+                downloaded = {
+                    "text": text,
+                    "fetched_at_utc": current_time.replace(microsecond=0).isoformat(),
+                    "source": "CelesTrak",
+                }
+            except DataUnavailableError as exc:
+                refresh_errors.append(str(exc))
+
+        refresh_error = "; ".join(refresh_errors)
+
+        if (
+            downloaded is None
+            and cached
+            and cache_age is not None
+            and cache_age <= max_cached_age
+        ):
+            _atomic_write_json(
+                path.with_name(f"{path.name}.state"),
+                {
+                    "last_attempt_utc": current_time.replace(microsecond=0).isoformat(),
+                    "error": refresh_error,
+                },
+            )
             return {
                 **cached,
                 "cache_status": "stale",
                 "refresh_error": refresh_error,
             }
-
-        if downloaded is None:
-            mirror_url = os.environ.get(TLE_MIRROR_URL_ENV, "").strip()
-            if mirror_url:
-                parsed_url = urlparse(mirror_url)
-                if parsed_url.scheme != "https" or not parsed_url.netloc:
-                    refresh_error = (
-                        f"{refresh_error}; configured mirror must be a direct HTTPS URL"
-                    )
-                else:
-                    try:
-                        text = _download_tle(mirror_url, celestrak=False)
-                        downloaded = {
-                            "text": text,
-                            "fetched_at_utc": current_time.replace(microsecond=0).isoformat(),
-                            "source": mirror_url,
-                        }
-                    except DataUnavailableError as exc:
-                        refresh_error = f"{refresh_error}; configured mirror failed: {exc}"
 
         if downloaded is not None:
             _write_tle_cache(path, downloaded)

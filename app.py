@@ -211,7 +211,8 @@ elif orbital:
     )
     if tle_catalog["cache_status"] == "stale":
         st.warning(
-            "CelesTrak could not refresh the catalog. AeroLink is using the "
+            "Neither the Hugging Face mirror nor CelesTrak could refresh the catalog. "
+            "AeroLink is using the "
             f"last valid cached TLE (up to five days old): {tle_catalog['refresh_error']}"
         )
 

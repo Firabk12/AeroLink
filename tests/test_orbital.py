@@ -1,13 +1,16 @@
 import unittest
 import tempfile
+from io import BytesIO
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pandas as pd
 import requests
 
 from aerolink.data import DataUnavailableError
 from aerolink.orbital import (
+    STARLINK_PARQUET_URL,
     fetch_starlink_tle,
     horizon_at_azimuth,
     parse_tle_catalog,
@@ -102,6 +105,7 @@ class OrbitalTests(unittest.TestCase):
         self.assertEqual(len(result["hourly"]), 1)
 
     @patch("aerolink.orbital.requests.get")
+    @patch.dict("os.environ", {"AEROLINK_TLE_MIRROR_URL": "https://example.org/starlink.tle"})
     def test_catalog_is_cached_and_not_refetched_within_two_hours(self, get):
         response = Mock()
         response.text = SAMPLE_TLE
@@ -126,6 +130,7 @@ class OrbitalTests(unittest.TestCase):
         )
 
     @patch("aerolink.orbital.requests.get")
+    @patch.dict("os.environ", {"AEROLINK_TLE_MIRROR_URL": "https://example.org/starlink.tle"})
     def test_403_uses_cached_catalog_and_throttles_followup_refresh(self, get):
         response = Mock()
         response.text = SAMPLE_TLE
@@ -148,9 +153,10 @@ class OrbitalTests(unittest.TestCase):
         self.assertIn("403 Forbidden", stale["refresh_error"])
         self.assertEqual(stale["text"], original["text"])
         self.assertEqual(still_stale["cache_status"], "stale")
-        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_count, 3)
 
     @patch("aerolink.orbital.requests.get")
+    @patch.dict("os.environ", {"AEROLINK_TLE_MIRROR_URL": "https://example.org/starlink.tle"})
     def test_blocked_first_request_is_throttled_even_without_a_catalog(self, get):
         response = Mock()
         response.raise_for_status.side_effect = requests.HTTPError("403 Forbidden")
@@ -166,11 +172,11 @@ class OrbitalTests(unittest.TestCase):
                     cache_path=cache_path, now=now + timedelta(minutes=10)
                 )
 
-        get.assert_called_once()
+        self.assertEqual(get.call_count, 2)
 
-    @patch.dict("os.environ", {"AEROLINK_TLE_MIRROR_URL": "https://example.org/starlink.tle"})
     @patch("aerolink.orbital.requests.get")
-    def test_configured_mirror_is_used_after_primary_fails(self, get):
+    @patch.dict("os.environ", {"AEROLINK_TLE_MIRROR_URL": "https://example.org/starlink.tle"})
+    def test_celestrak_fallback_is_used_after_mirror_fails(self, get):
         blocked = Mock()
         blocked.raise_for_status.side_effect = requests.HTTPError("403 Forbidden")
         mirrored = Mock()
@@ -185,9 +191,58 @@ class OrbitalTests(unittest.TestCase):
             )
 
         self.assertEqual(catalog["cache_status"], "updated")
-        self.assertEqual(catalog["source"], "https://example.org/starlink.tle")
+        self.assertEqual(catalog["source"], "CelesTrak")
         self.assertEqual(get.call_count, 2)
-        self.assertIsNone(get.call_args_list[1].kwargs["params"])
+        self.assertIsNone(get.call_args_list[0].kwargs["params"])
+        self.assertEqual(
+            get.call_args_list[1].kwargs["params"],
+            {"GROUP": "starlink", "FORMAT": "tle"},
+        )
+
+    @patch("aerolink.orbital.requests.get")
+    def test_huggingface_parquet_is_converted_to_tle_records(self, get):
+        parquet = BytesIO()
+        pd.DataFrame(
+            [
+                {
+                    "name": "STARLINK-1000",
+                    "line1": parse_tle_catalog(SAMPLE_TLE)[0].line1,
+                    "line2": parse_tle_catalog(SAMPLE_TLE)[0].line2,
+                }
+            ]
+        ).to_parquet(parquet, index=False)
+        response = Mock()
+        response.content = parquet.getvalue()
+        response.raise_for_status.return_value = None
+        get.return_value = response
+
+        from aerolink.orbital import _download_tle
+
+        tle_text = _download_tle(STARLINK_PARQUET_URL, celestrak=False)
+        records = parse_tle_catalog(tle_text)
+        self.assertEqual(records[0].name, "STARLINK-1000")
+        self.assertEqual(records[0].line1, parse_tle_catalog(SAMPLE_TLE)[0].line1)
+        self.assertEqual(get.call_args.args[0], STARLINK_PARQUET_URL)
+        self.assertIsNone(get.call_args.kwargs["params"])
+
+    @patch("aerolink.orbital.requests.get")
+    def test_invalid_parquet_response_falls_back_to_celestrak(self, get):
+        invalid_parquet = Mock()
+        invalid_parquet.content = b"not a parquet file"
+        invalid_parquet.raise_for_status.return_value = None
+        celestrak = Mock()
+        celestrak.text = SAMPLE_TLE
+        celestrak.raise_for_status.return_value = None
+        get.side_effect = [invalid_parquet, celestrak]
+
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = fetch_starlink_tle(
+                cache_path=Path(directory) / "starlink-tle.json",
+                now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            )
+
+        self.assertEqual(catalog["source"], "CelesTrak")
+        self.assertEqual(get.call_count, 2)
 
 
 if __name__ == "__main__":

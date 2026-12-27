@@ -44,7 +44,9 @@ The dashboard combines terrain risk, weather risk, and coverage-gap risk using
 the requested weights: `0.55`, `0.35`, and `0.10`. Weather and elevation are
 fetched live. Current Starlink general-perturbations TLEs are fetched from
 CelesTrak and propagated in Skyfield at five-minute intervals for the next 24
-hours. A sample counts as visible only when it clears both the 25-degree
+hours. AeroLink refreshes the Hugging Face Parquet mirror first, falls back to
+CelesTrak if that mirror is unavailable, and retains a local validated catalog.
+A sample counts as visible only when it clears both the 25-degree
 minimum operating elevation and the sampled terrain horizon. The hourly
 coverage-gap component is the fraction of samples without any visible
 satellite. Beyond the 24-hour orbital window, that component remains the
@@ -66,12 +68,11 @@ cached in memory for 30 minutes, terrain for 24 hours, and TLE catalogs for
 two hours while the Streamlit process is running. TLE catalogs are also saved
 to `~/.cache/aerolink/starlink-tle.json` (override with
 `AEROLINK_TLE_CACHE`) and are not requested from CelesTrak more than once per
-two hours. If CelesTrak is unavailable or rate-limits the app, AeroLink uses
-the last valid local catalog for up to five days and shows a stale-data warning.
-Set `AEROLINK_TLE_MIRROR_URL` to an operator-verified direct URL to a raw TLE
-file (not a repository homepage) to enable a backup source when there is no
-usable local cache. AeroLink validates mirror responses as TLE data before
-using them.
+two hours. If both TLE sources are unavailable, AeroLink uses the last valid
+local catalog for up to five days and shows a stale-data warning.
+`AEROLINK_TLE_MIRROR_URL` can override the default direct Hugging Face Parquet
+URL; AeroLink validates its required `name`, `line1`, and `line2` columns
+before using the catalog.
 
 ## Next milestones
 
