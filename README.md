@@ -43,6 +43,10 @@ the latitude and longitude fields. You can still select an example or type
 coordinates directly. The dashboard opens over Ethiopia with presets for
 Addis Ababa, Bahir Dar, Gondar, Mekelle, Hawassa, and Dire Dawa.
 
+The dashboard includes an animated welcome banner and an expandable in-app
+guide covering site selection, score interpretation, data assumptions, and
+exports.
+
 ## What the current score means
 
 The dashboard combines terrain risk, weather risk, and coverage-gap risk using

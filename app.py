@@ -31,8 +31,175 @@ from aerolink.reporting import generate_site_report
 
 
 st.set_page_config(page_title="AeroLink", layout="wide")
-st.title("AeroLink")
-st.caption("Terrain- and weather-aware LEO connectivity planning")
+st.markdown(
+    """
+    <style>
+    .aerolink-hero {
+        position: relative;
+        overflow: hidden;
+        min-height: 178px;
+        padding: 26px 32px;
+        border: 1px solid rgba(69, 184, 172, .32);
+        border-radius: 20px;
+        background: radial-gradient(ellipse at 80% 20%, rgba(69,184,172,.20), transparent 36%),
+                    linear-gradient(115deg, #102b3a 0%, #153f4b 58%, #15584f 100%);
+        color: #f5fbfa;
+        box-shadow: 0 16px 42px rgba(12, 42, 52, .16);
+        margin: 0 0 14px 0;
+    }
+    .aerolink-hero h1 {
+        color: #f5fbfa;
+        font-size: clamp(2rem, 5vw, 3.2rem);
+        line-height: 1;
+        letter-spacing: -.04em;
+        margin: 0 0 10px 0;
+    }
+    .aerolink-hero p {
+        color: #c7e2df;
+        font-size: 1.02rem;
+        margin: 0;
+        max-width: 620px;
+    }
+    .aerolink-hero .tag {
+        display: inline-block;
+        border: 1px solid rgba(168, 232, 222, .32);
+        border-radius: 999px;
+        padding: 5px 10px;
+        margin-bottom: 13px;
+        color: #a8e8de;
+        font-size: .74rem;
+        letter-spacing: .08em;
+        text-transform: uppercase;
+    }
+    .aerolink-sky {
+        position: absolute;
+        width: 210px;
+        height: 210px;
+        top: -20px;
+        right: 5%;
+        border: 1px solid rgba(196, 242, 233, .18);
+        border-radius: 50%;
+        animation: aerolink-pulse 5s ease-in-out infinite;
+    }
+    .aerolink-sky:before, .aerolink-sky:after {
+        content: "";
+        position: absolute;
+        inset: 22px;
+        border: 1px solid rgba(196, 242, 233, .16);
+        border-radius: 50%;
+        transform: rotateX(62deg) rotate(-24deg);
+    }
+    .aerolink-sky:after { inset: 45px; transform: rotateX(62deg) rotate(36deg); }
+    .aerolink-earth {
+        position: absolute;
+        width: 48px;
+        height: 48px;
+        left: 50%;
+        top: 50%;
+        border-radius: 50%;
+        transform: translate(-50%, -50%);
+        background: radial-gradient(circle at 32% 28%, #a8e8de, #45b8ac 48%, #17636a 78%);
+        box-shadow: 0 0 32px rgba(69, 184, 172, .62);
+    }
+    .aerolink-orbit {
+        position: absolute;
+        inset: 0;
+        animation: aerolink-spin 8s linear infinite;
+    }
+    .aerolink-satellite {
+        position: absolute;
+        top: 8px;
+        left: 50%;
+        font-size: 22px;
+        filter: drop-shadow(0 0 7px rgba(168,232,222,.85));
+        transform: translateX(-50%);
+    }
+    @keyframes aerolink-spin { to { transform: rotate(360deg); } }
+    @keyframes aerolink-pulse { 50% { opacity: .68; transform: scale(1.035); } }
+    @media (prefers-reduced-motion: reduce) {
+        .aerolink-orbit, .aerolink-sky { animation: none; }
+    }
+    @media (max-width: 640px) {
+        .aerolink-hero { padding: 22px; }
+        .aerolink-sky { right: -70px; opacity: .65; }
+        .aerolink-hero p { max-width: 75%; }
+    }
+    </style>
+    <section class="aerolink-hero" aria-label="AeroLink connectivity-risk dashboard">
+      <div class="aerolink-sky" aria-hidden="true">
+        <div class="aerolink-earth"></div>
+        <div class="aerolink-orbit"><span class="aerolink-satellite">🛰️</span></div>
+      </div>
+      <span class="tag">Site connectivity planner</span>
+      <h1>AeroLink</h1>
+      <p>See how terrain, weather, and estimated satellite visibility shape a site's connectivity risk.</p>
+    </section>
+    """,
+    unsafe_allow_html=True,
+)
+
+if "welcome_dismissed" not in st.session_state:
+    st.session_state.welcome_dismissed = False
+
+if not st.session_state.welcome_dismissed:
+    welcome_col, dismiss_col = st.columns([5, 1])
+    with welcome_col:
+        st.info(
+            "**Welcome!** Choose an Ethiopian example or click the map, then "
+            "explore the terrain profile, risk timeline, placement comparison, "
+            "and printable field report below."
+        )
+    with dismiss_col:
+        st.button(
+            "Start exploring",
+            key="dismiss_welcome",
+            type="primary",
+            use_container_width=True,
+            on_click=lambda: st.session_state.update(welcome_dismissed=True),
+        )
+
+with st.expander("About AeroLink · quick start · how to read this dashboard", expanded=False):
+    about_col, steps_col = st.columns(2)
+    with about_col:
+        st.markdown(
+            """
+            **What is AeroLink?**
+
+            A planning tool that combines elevation samples, weather forecasts,
+            and estimated low-Earth-orbit satellite visibility to help compare
+            connectivity risk at a field site. It is a student project and an
+            early planning simulator—not a service-availability guarantee.
+
+            **How to use it**
+
+            1. Pick an Ethiopian city, click the sidebar map, or enter coordinates.
+            2. Give the site a name and choose a Ku or Ka weather assumption.
+            3. Review the score, terrain radar, hourly risk, and placement table.
+            4. Download a CSV or printable PDF for your field notes.
+            """
+        )
+    with steps_col:
+        st.markdown(
+            """
+            **Reading the score**
+
+            Resilience runs from 0–100 (higher is better). Risk labels are Low
+            (75–100), Moderate (50–74), High (25–49), and Severe (0–24).
+            Terrain, weather, and coverage-gap components are shown separately.
+
+            **What the estimates include—and miss**
+
+            - Terrain is sampled in 12 directions at 250 m, 750 m, and 1.5 km.
+            - Weather uses forecast rain/cloud data and a simplified band-specific
+              attenuation proxy, not a calibrated radio link budget.
+            - Orbital passes use current TLEs and five-minute samples when the feed
+              is available; beyond the 24-hour pass window the coverage component
+              uses a neutral placeholder.
+            - Buildings, dish hardware, network scheduling, and real service
+              availability are not modeled. Placement candidates share weather
+              and coverage inputs; they are not separate pass predictions.
+            """
+        )
 
 DEMOS = {
     "Addis Ababa, Ethiopia": (8.9806, 38.7578),
@@ -94,9 +261,16 @@ st.sidebar.selectbox(
     list(DEMOS),
     key="demo_location",
     on_change=set_demo_coordinates,
+    help="Jump to a sample site in Ethiopia, or choose Custom coordinates to keep your map/manual selection.",
 )
 latitude = st.sidebar.number_input(
-    "Latitude", min_value=-90.0, max_value=90.0, step=0.0001, format="%.4f", key="latitude"
+    "Latitude",
+    min_value=-90.0,
+    max_value=90.0,
+    step=0.0001,
+    format="%.4f",
+    key="latitude",
+    help="North/south position in decimal degrees. Clicking the map fills this in.",
 )
 longitude = st.sidebar.number_input(
     "Longitude",
@@ -105,9 +279,15 @@ longitude = st.sidebar.number_input(
     step=0.0001,
     format="%.4f",
     key="longitude",
+    help="East/west position in decimal degrees. Clicking the map fills this in.",
 )
 site_name = st.sidebar.text_input("Site name", value="Planning site")
-band = st.sidebar.selectbox("Radio band assumption", ["Ka (20 GHz)", "Ku (12 GHz)"])
+band = st.sidebar.selectbox(
+    "Radio band assumption",
+    ["Ka (20 GHz)", "Ku (12 GHz)"],
+    help="Select the representative frequency used by the simplified rain attenuation estimate.",
+)
+st.sidebar.caption("The animated satellite is decorative; orbital paths are shown only when live TLE data are available.")
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
