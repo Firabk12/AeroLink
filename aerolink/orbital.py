@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from math import floor, isfinite
+from pathlib import Path
+from threading import Lock
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from skyfield.api import EarthSatellite, load, wgs84
@@ -17,6 +22,12 @@ from aerolink.model import MIN_OPERATING_ELEVATION_DEG
 
 STARLINK_TLE_URL = "https://celestrak.org/NORAD/elements/gp.php"
 TLE_REQUEST_TIMEOUT_SECONDS = 30
+TLE_REFRESH_INTERVAL = timedelta(hours=2)
+MAX_CACHED_TLE_AGE = timedelta(days=5)
+TLE_CACHE_PATH_ENV = "AEROLINK_TLE_CACHE"
+TLE_MIRROR_URL_ENV = "AEROLINK_TLE_MIRROR_URL"
+TLE_USER_AGENT = "AeroLink/0.1 (LEO connectivity planning simulator)"
+_tle_cache_lock = Lock()
 
 
 @dataclass(frozen=True)
@@ -26,23 +37,203 @@ class TLERecord:
     line2: str
 
 
-def fetch_starlink_tle() -> dict[str, str]:
-    """Fetch the current Starlink general-perturbations TLE catalog."""
-    fetched_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+def _default_tle_cache_path() -> Path:
+    configured_path = os.environ.get(TLE_CACHE_PATH_ENV)
+    if configured_path:
+        return Path(configured_path).expanduser()
+    return Path.home() / ".cache" / "aerolink" / "starlink-tle.json"
+
+
+def _read_tle_cache(path: Path) -> dict[str, str] | None:
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        text = payload["text"]
+        fetched_at = datetime.fromisoformat(payload["fetched_at_utc"])
+        source = payload["source"]
+        if not isinstance(text, str) or not isinstance(source, str):
+            raise ValueError("Invalid cache field types.")
+        parse_tle_catalog(text)
+        if fetched_at.tzinfo is None:
+            raise ValueError("Cached timestamp has no timezone.")
+        return {
+            "text": text,
+            "fetched_at_utc": fetched_at.astimezone(timezone.utc).isoformat(),
+            "source": source,
+        }
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    except DataUnavailableError:
+        return None
+
+
+def _read_refresh_state(path: Path) -> dict[str, str] | None:
+    state_path = path.with_name(f"{path.name}.state")
+    try:
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        attempted_at = datetime.fromisoformat(payload["last_attempt_utc"])
+        if attempted_at.tzinfo is None or not isinstance(payload.get("error", ""), str):
+            return None
+        return {
+            "last_attempt_utc": attempted_at.astimezone(timezone.utc).isoformat(),
+            "error": payload.get("error", ""),
+        }
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _atomic_write_json(path: Path, payload: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(f"{path.name}.tmp")
+    try:
+        temporary_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        temporary_path.replace(path)
+    except OSError as exc:
+        temporary_path.unlink(missing_ok=True)
+        raise DataUnavailableError(f"Could not persist Starlink orbital cache: {exc}") from exc
+
+
+def _write_tle_cache(path: Path, catalog: dict[str, str]) -> None:
+    _atomic_write_json(path, catalog)
+
+
+def _download_tle(url: str, *, celestrak: bool) -> str:
     try:
         response = requests.get(
-            STARLINK_TLE_URL,
-            params={"GROUP": "starlink", "FORMAT": "tle"},
+            url,
+            params={"GROUP": "starlink", "FORMAT": "tle"} if celestrak else None,
+            headers={"User-Agent": TLE_USER_AGENT},
             timeout=TLE_REQUEST_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
     except requests.RequestException as exc:
-        raise DataUnavailableError(f"Starlink orbital data unavailable: {exc}") from exc
+        raise DataUnavailableError(f"Starlink orbital data unavailable from {url}: {exc}") from exc
 
-    tle_text = response.text.strip()
-    if not tle_text:
-        raise DataUnavailableError("CelesTrak returned an empty Starlink TLE catalog.")
-    return {"text": tle_text, "fetched_at_utc": fetched_at}
+    text = response.text.strip()
+    try:
+        parse_tle_catalog(text)
+    except DataUnavailableError as exc:
+        raise DataUnavailableError(
+            f"Orbital data source returned an invalid TLE catalog: {url}"
+        ) from exc
+    return text
+
+
+def fetch_starlink_tle(
+    *,
+    cache_path: str | Path | None = None,
+    now: datetime | None = None,
+    refresh_interval: timedelta = TLE_REFRESH_INTERVAL,
+    max_cached_age: timedelta = MAX_CACHED_TLE_AGE,
+) -> dict[str, str]:
+    """Reuse a validated local catalog and refresh CelesTrak at most every two hours.
+
+    A recent valid cache is returned when refresh is rate-limited or unavailable.
+    An optional operator-configured mirror can be used when no usable cache exists.
+    """
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        raise ValueError("Cache evaluation time must include a timezone.")
+    current_time = current_time.astimezone(timezone.utc)
+    path = Path(cache_path) if cache_path is not None else _default_tle_cache_path()
+
+    with _tle_cache_lock:
+        cached = _read_tle_cache(path)
+        cache_age = (
+            current_time - datetime.fromisoformat(cached["fetched_at_utc"])
+            if cached
+            else None
+        )
+        refresh_state = _read_refresh_state(path)
+        last_attempt = (
+            datetime.fromisoformat(refresh_state["last_attempt_utc"])
+            if refresh_state
+            else datetime.fromisoformat(cached["fetched_at_utc"])
+            if cached
+            else None
+        )
+        if last_attempt and current_time - last_attempt < refresh_interval:
+            if cached and cache_age is not None and cache_age <= max_cached_age:
+                status = "cached" if cache_age < refresh_interval else "stale"
+                return {
+                    **cached,
+                    "cache_status": status,
+                    "refresh_error": refresh_state["error"] if refresh_state else "",
+                }
+            if refresh_state and refresh_state["error"]:
+                raise DataUnavailableError(
+                    f"{refresh_state['error']} (refresh is throttled for two hours after each attempt)"
+                )
+
+        refresh_error = ""
+        downloaded: dict[str, str] | None = None
+        try:
+            text = _download_tle(STARLINK_TLE_URL, celestrak=True)
+            downloaded = {
+                "text": text,
+                "fetched_at_utc": current_time.replace(microsecond=0).isoformat(),
+                "source": "CelesTrak",
+            }
+        except DataUnavailableError as exc:
+            refresh_error = str(exc)
+
+        if downloaded is None and cached and cache_age is not None and cache_age <= max_cached_age:
+            refresh_state = {
+                "last_attempt_utc": current_time.replace(microsecond=0).isoformat(),
+                "error": refresh_error,
+            }
+            _atomic_write_json(path.with_name(f"{path.name}.state"), refresh_state)
+            return {
+                **cached,
+                "cache_status": "stale",
+                "refresh_error": refresh_error,
+            }
+
+        if downloaded is None:
+            mirror_url = os.environ.get(TLE_MIRROR_URL_ENV, "").strip()
+            if mirror_url:
+                parsed_url = urlparse(mirror_url)
+                if parsed_url.scheme != "https" or not parsed_url.netloc:
+                    refresh_error = (
+                        f"{refresh_error}; configured mirror must be a direct HTTPS URL"
+                    )
+                else:
+                    try:
+                        text = _download_tle(mirror_url, celestrak=False)
+                        downloaded = {
+                            "text": text,
+                            "fetched_at_utc": current_time.replace(microsecond=0).isoformat(),
+                            "source": mirror_url,
+                        }
+                    except DataUnavailableError as exc:
+                        refresh_error = f"{refresh_error}; configured mirror failed: {exc}"
+
+        if downloaded is not None:
+            _write_tle_cache(path, downloaded)
+            _atomic_write_json(
+                path.with_name(f"{path.name}.state"),
+                {
+                    "last_attempt_utc": current_time.replace(microsecond=0).isoformat(),
+                    "error": "",
+                },
+            )
+            return {**downloaded, "cache_status": "updated", "refresh_error": ""}
+
+        _atomic_write_json(
+            path.with_name(f"{path.name}.state"),
+            {
+                "last_attempt_utc": current_time.replace(microsecond=0).isoformat(),
+                "error": refresh_error,
+            },
+        )
+
+        if cached:
+            refresh_error = (
+                f"{refresh_error}; cached TLE is {cache_age} old, exceeding "
+                f"the {max_cached_age} maximum"
+            )
+        raise DataUnavailableError(refresh_error or "No usable Starlink TLE catalog is available.")
 
 
 def parse_tle_catalog(tle_text: str) -> list[TLERecord]:

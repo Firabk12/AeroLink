@@ -1,12 +1,24 @@
 import unittest
-from datetime import datetime, timezone
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import requests
 
 from aerolink.data import DataUnavailableError
 from aerolink.orbital import (
+    fetch_starlink_tle,
     horizon_at_azimuth,
     parse_tle_catalog,
     summarize_visible_tracks,
     predict_starlink_visibility,
+)
+
+SAMPLE_TLE = (
+    "STARLINK-1000\n"
+    "1 44713U 19074A   20344.54886574  .00000829  00000-0  66257-4 0  9990\n"
+    "2 44713  53.0542  72.4613 0001417  87.6640 272.4491 15.06391745  1234\n"
 )
 
 
@@ -75,24 +87,107 @@ class OrbitalTests(unittest.TestCase):
         self.assertEqual(len(result["passes"]), 1)
 
     def test_skyfield_propagates_a_tle_catalog(self):
-        tle = (
-            "STARLINK-1000\n"
-            "1 44713U 19074A   20344.54886574  .00000829  00000-0  66257-4 0  9990\n"
-            "2 44713  53.0542  72.4613 0001417  87.6640 272.4491 15.06391745  1234\n"
-        )
         result = predict_starlink_visibility(
             27.7,
             85.3,
             1000,
             list(range(0, 360, 30)),
             [0.0] * 12,
-            tle_text=tle,
+            tle_text=SAMPLE_TLE,
             start_time=datetime(2020, 12, 9, 13, 0, tzinfo=timezone.utc),
             duration_hours=1,
         )
         self.assertEqual(result["catalog_satellite_count"], 1)
         self.assertEqual(result["sample_interval_minutes"], 5)
         self.assertEqual(len(result["hourly"]), 1)
+
+    @patch("aerolink.orbital.requests.get")
+    def test_catalog_is_cached_and_not_refetched_within_two_hours(self, get):
+        response = Mock()
+        response.text = SAMPLE_TLE
+        response.raise_for_status.return_value = None
+        get.return_value = response
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "starlink-tle.json"
+            first = fetch_starlink_tle(cache_path=cache_path, now=now)
+            second = fetch_starlink_tle(
+                cache_path=cache_path, now=now + timedelta(minutes=45)
+            )
+
+        self.assertEqual(first["cache_status"], "updated")
+        self.assertEqual(second["cache_status"], "cached")
+        self.assertEqual(first["text"], second["text"])
+        get.assert_called_once()
+        self.assertEqual(
+            get.call_args.kwargs["headers"]["User-Agent"],
+            "AeroLink/0.1 (LEO connectivity planning simulator)",
+        )
+
+    @patch("aerolink.orbital.requests.get")
+    def test_403_uses_cached_catalog_and_throttles_followup_refresh(self, get):
+        response = Mock()
+        response.text = SAMPLE_TLE
+        response.raise_for_status.return_value = None
+        get.return_value = response
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "starlink-tle.json"
+            original = fetch_starlink_tle(cache_path=cache_path, now=now)
+            response.raise_for_status.side_effect = requests.HTTPError("403 Forbidden")
+            stale = fetch_starlink_tle(
+                cache_path=cache_path, now=now + timedelta(hours=3)
+            )
+            still_stale = fetch_starlink_tle(
+                cache_path=cache_path, now=now + timedelta(hours=3, minutes=15)
+            )
+
+        self.assertEqual(stale["cache_status"], "stale")
+        self.assertIn("403 Forbidden", stale["refresh_error"])
+        self.assertEqual(stale["text"], original["text"])
+        self.assertEqual(still_stale["cache_status"], "stale")
+        self.assertEqual(get.call_count, 2)
+
+    @patch("aerolink.orbital.requests.get")
+    def test_blocked_first_request_is_throttled_even_without_a_catalog(self, get):
+        response = Mock()
+        response.raise_for_status.side_effect = requests.HTTPError("403 Forbidden")
+        get.return_value = response
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "starlink-tle.json"
+            with self.assertRaises(DataUnavailableError):
+                fetch_starlink_tle(cache_path=cache_path, now=now)
+            with self.assertRaisesRegex(DataUnavailableError, "throttled"):
+                fetch_starlink_tle(
+                    cache_path=cache_path, now=now + timedelta(minutes=10)
+                )
+
+        get.assert_called_once()
+
+    @patch.dict("os.environ", {"AEROLINK_TLE_MIRROR_URL": "https://example.org/starlink.tle"})
+    @patch("aerolink.orbital.requests.get")
+    def test_configured_mirror_is_used_after_primary_fails(self, get):
+        blocked = Mock()
+        blocked.raise_for_status.side_effect = requests.HTTPError("403 Forbidden")
+        mirrored = Mock()
+        mirrored.text = SAMPLE_TLE
+        mirrored.raise_for_status.return_value = None
+        get.side_effect = [blocked, mirrored]
+
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = fetch_starlink_tle(
+                cache_path=Path(directory) / "starlink-tle.json",
+                now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            )
+
+        self.assertEqual(catalog["cache_status"], "updated")
+        self.assertEqual(catalog["source"], "https://example.org/starlink.tle")
+        self.assertEqual(get.call_count, 2)
+        self.assertIsNone(get.call_args_list[1].kwargs["params"])
 
 
 if __name__ == "__main__":

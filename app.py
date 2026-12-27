@@ -79,7 +79,7 @@ def cached_terrain(lat: float, lon: float, name: str) -> dict:
     return fetch_terrain_profiles(terrain_candidates(Site(name, lat, lon)))
 
 
-@st.cache_data(ttl=10800, show_spinner=False)
+@st.cache_data(ttl=7200, show_spinner=False)
 def cached_tle_catalog() -> dict:
     return fetch_starlink_tle()
 
@@ -205,9 +205,15 @@ if orbital_error:
 elif orbital:
     st.caption(
         f"Propagated {orbital['catalog_satellite_count']:,} Starlink TLEs · "
-        f"TLE fetched {tle_catalog['fetched_at_utc']} · "
+        f"TLE {tle_catalog['cache_status']} from {tle_catalog['source']} · "
+        f"catalog fetched {tle_catalog['fetched_at_utc']} · "
         f"{orbital['sample_interval_minutes']}-minute sampling."
     )
+    if tle_catalog["cache_status"] == "stale":
+        st.warning(
+            "CelesTrak could not refresh the catalog. AeroLink is using the "
+            f"last valid cached TLE (up to five days old): {tle_catalog['refresh_error']}"
+        )
 
 metric_columns = st.columns(4)
 metric_columns[0].metric(
