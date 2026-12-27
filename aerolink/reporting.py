@@ -207,7 +207,7 @@ def generate_site_report(
                 "Cloud impact is a heuristic. Terrain is sampled in 12 directions "
                 "at 250 m, 750 m, and 1.5 km; it does not represent buildings or "
                 "all local obstructions. Orbital coverage is sampled every five "
-                "minutes with current TLEs and a 25° minimum elevation; the "
+                "minutes with current orbital elements and a 25° minimum elevation; the "
                 "coverage-gap score is a sampled planning estimate, not a service "
                 "availability guarantee. Placement scoring assumes the same "
                 "forecast weather at all candidate positions and does not account "

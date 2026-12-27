@@ -10,6 +10,7 @@ import requests
 
 from aerolink.data import DataUnavailableError
 from aerolink.orbital import (
+    STARLINK_OMM_URL,
     STARLINK_PARQUET_URL,
     fetch_starlink_tle,
     horizon_at_azimuth,
@@ -23,6 +24,29 @@ SAMPLE_TLE = (
     "1 44713U 19074A   20344.54886574  .00000829  00000-0  66257-4 0  9990\n"
     "2 44713  53.0542  72.4613 0001417  87.6640 272.4491 15.06391745  1234\n"
 )
+SAMPLE_OMM = {
+    "OBJECT_NAME": "STARLINK-1000",
+    "OBJECT_ID": "2019-074A",
+    "CENTER_NAME": "EARTH",
+    "REF_FRAME": "TEME",
+    "TIME_SYSTEM": "UTC",
+    "MEAN_ELEMENT_THEORY": "SGP4",
+    "EPOCH": "2020-12-09T13:10:22.000000",
+    "MEAN_MOTION": 15.06391745,
+    "ECCENTRICITY": 0.0001417,
+    "INCLINATION": 53.0542,
+    "RA_OF_ASC_NODE": 72.4613,
+    "ARG_OF_PERICENTER": 87.6640,
+    "MEAN_ANOMALY": 272.4491,
+    "EPHEMERIS_TYPE": 0,
+    "CLASSIFICATION_TYPE": "U",
+    "NORAD_CAT_ID": 44713,
+    "ELEMENT_SET_NO": 999,
+    "REV_AT_EPOCH": 1234,
+    "BSTAR": 0.000066257,
+    "MEAN_MOTION_DOT": 0.00000829,
+    "MEAN_MOTION_DDOT": 0.0,
+}
 
 
 class OrbitalTests(unittest.TestCase):
@@ -104,6 +128,20 @@ class OrbitalTests(unittest.TestCase):
         self.assertEqual(result["sample_interval_minutes"], 5)
         self.assertEqual(len(result["hourly"]), 1)
 
+    def test_skyfield_propagates_an_omm_catalog(self):
+        result = predict_starlink_visibility(
+            27.7,
+            85.3,
+            1000,
+            list(range(0, 360, 30)),
+            [0.0] * 12,
+            omm_records=[SAMPLE_OMM],
+            start_time=datetime(2020, 12, 9, 13, 0, tzinfo=timezone.utc),
+            duration_hours=1,
+        )
+        self.assertEqual(result["catalog_satellite_count"], 1)
+        self.assertEqual(len(result["hourly"]), 1)
+
     @patch("aerolink.orbital.requests.get")
     @patch.dict("os.environ", {"AEROLINK_TLE_MIRROR_URL": "https://example.org/starlink.tle"})
     def test_catalog_is_cached_and_not_refetched_within_two_hours(self, get):
@@ -176,28 +214,62 @@ class OrbitalTests(unittest.TestCase):
 
     @patch("aerolink.orbital.requests.get")
     @patch.dict("os.environ", {"AEROLINK_TLE_MIRROR_URL": "https://example.org/starlink.tle"})
+    def test_legacy_celestrak_failure_state_does_not_block_mirror_refresh(self, get):
+        response = Mock()
+        response.text = SAMPLE_TLE
+        response.raise_for_status.return_value = None
+        get.return_value = response
+        now = datetime(2026, 1, 1, 0, 30, tzinfo=timezone.utc)
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "starlink-tle.json"
+            state_path = cache_path.with_name(f"{cache_path.name}.state")
+            state_path.write_text(
+                '{"last_attempt_utc":"2026-01-01T00:00:00+00:00",'
+                '"error":"CelesTrak returned 403"}',
+                encoding="utf-8",
+            )
+
+            catalog = fetch_starlink_tle(cache_path=cache_path, now=now)
+
+        self.assertEqual(catalog["cache_status"], "updated")
+        self.assertEqual(catalog["text"], SAMPLE_TLE.strip())
+        get.assert_called_once()
+
+    @patch("aerolink.orbital.requests.get")
+    @patch.dict("os.environ", {"AEROLINK_TLE_MIRROR_URL": "https://example.org/starlink.tle"})
     def test_celestrak_fallback_is_used_after_mirror_fails(self, get):
         blocked = Mock()
         blocked.raise_for_status.side_effect = requests.HTTPError("403 Forbidden")
-        mirrored = Mock()
-        mirrored.text = SAMPLE_TLE
-        mirrored.raise_for_status.return_value = None
-        get.side_effect = [blocked, mirrored]
+        omm_response = Mock()
+        omm_response.raise_for_status.return_value = None
+        omm_response.json.return_value = [SAMPLE_OMM]
+        get.side_effect = [blocked, omm_response]
 
         with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "starlink-tle.json"
             catalog = fetch_starlink_tle(
-                cache_path=Path(directory) / "starlink-tle.json",
+                cache_path=cache_path,
                 now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            )
+            cached = fetch_starlink_tle(
+                cache_path=cache_path,
+                now=datetime(2026, 1, 1, 0, 30, tzinfo=timezone.utc),
             )
 
         self.assertEqual(catalog["cache_status"], "updated")
-        self.assertEqual(catalog["source"], "CelesTrak")
+        self.assertEqual(catalog["source"], "CelesTrak OMM JSON")
+        self.assertEqual(catalog["format"], "omm")
+        self.assertEqual(catalog["omm_records"], [SAMPLE_OMM])
         self.assertEqual(get.call_count, 2)
-        self.assertIsNone(get.call_args_list[0].kwargs["params"])
         self.assertEqual(
             get.call_args_list[1].kwargs["params"],
-            {"GROUP": "starlink", "FORMAT": "tle"},
+            {"GROUP": "starlink", "FORMAT": "json"},
         )
+        self.assertEqual(get.call_args_list[1].args[0], STARLINK_OMM_URL)
+        self.assertEqual(cached["cache_status"], "cached")
+        self.assertEqual(cached["omm_records"], [SAMPLE_OMM])
+        self.assertEqual(get.call_count, 2)
 
     @patch("aerolink.orbital.requests.get")
     def test_huggingface_parquet_is_converted_to_tle_records(self, get):
@@ -218,12 +290,12 @@ class OrbitalTests(unittest.TestCase):
 
         from aerolink.orbital import _download_tle
 
-        tle_text = _download_tle(STARLINK_PARQUET_URL, celestrak=False)
+        tle_text = _download_tle(STARLINK_PARQUET_URL)
         records = parse_tle_catalog(tle_text)
         self.assertEqual(records[0].name, "STARLINK-1000")
         self.assertEqual(records[0].line1, parse_tle_catalog(SAMPLE_TLE)[0].line1)
         self.assertEqual(get.call_args.args[0], STARLINK_PARQUET_URL)
-        self.assertIsNone(get.call_args.kwargs["params"])
+        self.assertNotIn("params", get.call_args.kwargs)
 
     @patch("aerolink.orbital.requests.get")
     def test_invalid_parquet_response_falls_back_to_celestrak(self, get):
@@ -231,8 +303,8 @@ class OrbitalTests(unittest.TestCase):
         invalid_parquet.content = b"not a parquet file"
         invalid_parquet.raise_for_status.return_value = None
         celestrak = Mock()
-        celestrak.text = SAMPLE_TLE
         celestrak.raise_for_status.return_value = None
+        celestrak.json.return_value = [SAMPLE_OMM]
         get.side_effect = [invalid_parquet, celestrak]
 
         with tempfile.TemporaryDirectory() as directory:
@@ -241,8 +313,19 @@ class OrbitalTests(unittest.TestCase):
                 now=datetime(2026, 1, 1, tzinfo=timezone.utc),
             )
 
-        self.assertEqual(catalog["source"], "CelesTrak")
+        self.assertEqual(catalog["source"], "CelesTrak OMM JSON")
         self.assertEqual(get.call_count, 2)
+
+    @patch("aerolink.orbital.requests.get")
+    def test_omm_http_error_is_reported_without_retry(self, get):
+        response = Mock()
+        response.raise_for_status.side_effect = requests.HTTPError("403 Forbidden")
+        get.return_value = response
+        with self.assertRaisesRegex(DataUnavailableError, "CelesTrak.*403 Forbidden"):
+            from aerolink.orbital import _download_celestrak_omm
+
+            _download_celestrak_omm()
+        get.assert_called_once()
 
 
 if __name__ == "__main__":

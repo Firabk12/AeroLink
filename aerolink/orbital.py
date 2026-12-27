@@ -23,7 +23,7 @@ from aerolink.data import DataUnavailableError
 from aerolink.model import MIN_OPERATING_ELEVATION_DEG
 
 
-STARLINK_TLE_URL = "https://celestrak.org/NORAD/elements/gp.php"
+STARLINK_OMM_URL = "https://celestrak.org/NORAD/elements/gp.php"
 STARLINK_PARQUET_URL = (
     "https://huggingface.co/datasets/juliensimon/starlink-tle-latest/"
     "resolve/main/data/starlink.parquet?download=true"
@@ -56,16 +56,27 @@ def _read_tle_cache(path: Path) -> dict[str, str] | None:
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        text = payload["text"]
         fetched_at = datetime.fromisoformat(payload["fetched_at_utc"])
         source = payload["source"]
-        if not isinstance(text, str) or not isinstance(source, str):
+        catalog_format = payload.get("format", "tle")
+        if not isinstance(source, str):
             raise ValueError("Invalid cache field types.")
-        parse_tle_catalog(text)
         if fetched_at.tzinfo is None:
             raise ValueError("Cached timestamp has no timezone.")
+        if catalog_format == "omm":
+            records = payload["omm_records"]
+            validate_omm_catalog(records)
+            catalog = {"format": "omm", "omm_records": records}
+        elif catalog_format == "tle":
+            text = payload["text"]
+            if not isinstance(text, str):
+                raise ValueError("Invalid cached TLE field type.")
+            parse_tle_catalog(text)
+            catalog = {"format": "tle", "text": text}
+        else:
+            raise ValueError(f"Unsupported cached orbital format: {catalog_format}")
         return {
-            "text": text,
+            **catalog,
             "fetched_at_utc": fetched_at.astimezone(timezone.utc).isoformat(),
             "source": source,
         }
@@ -79,13 +90,26 @@ def _read_refresh_state(path: Path) -> dict[str, str] | None:
     state_path = path.with_name(f"{path.name}.state")
     try:
         payload = json.loads(state_path.read_text(encoding="utf-8"))
-        attempted_at = datetime.fromisoformat(payload["last_attempt_utc"])
-        if attempted_at.tzinfo is None or not isinstance(payload.get("error", ""), str):
+        error = payload.get("error", "")
+        if not isinstance(error, str):
             return None
-        return {
-            "last_attempt_utc": attempted_at.astimezone(timezone.utc).isoformat(),
-            "error": payload.get("error", ""),
-        }
+        state = {"error": error}
+        for key in ("last_attempt_utc", "mirror_attempt_utc", "celestrak_attempt_utc"):
+            value = payload.get(key)
+            if value:
+                attempted_at = datetime.fromisoformat(value)
+                if attempted_at.tzinfo is None:
+                    return None
+                state[key] = attempted_at.astimezone(timezone.utc).isoformat()
+        # Migrate the old shared timestamp as a CelesTrak attempt. It must not
+        # prevent the newly configured primary mirror from being tried.
+        if (
+            "celestrak_attempt_utc" not in state
+            and "mirror_attempt_utc" not in state
+            and "last_attempt_utc" in state
+        ):
+            state["celestrak_attempt_utc"] = state["last_attempt_utc"]
+        return state
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
         return None
 
@@ -101,15 +125,35 @@ def _atomic_write_json(path: Path, payload: dict[str, str]) -> None:
         raise DataUnavailableError(f"Could not persist Starlink orbital cache: {exc}") from exc
 
 
+def _write_refresh_state(
+    path: Path,
+    *,
+    now: datetime,
+    mirror_attempt: datetime | None,
+    celestrak_attempt: datetime | None,
+    error: str,
+) -> None:
+    payload = {
+        "last_attempt_utc": now.replace(microsecond=0).isoformat(),
+        "error": error,
+    }
+    if mirror_attempt:
+        payload["mirror_attempt_utc"] = mirror_attempt.replace(microsecond=0).isoformat()
+    if celestrak_attempt:
+        payload["celestrak_attempt_utc"] = (
+            celestrak_attempt.replace(microsecond=0).isoformat()
+        )
+    _atomic_write_json(path.with_name(f"{path.name}.state"), payload)
+
+
 def _write_tle_cache(path: Path, catalog: dict[str, str]) -> None:
     _atomic_write_json(path, catalog)
 
 
-def _download_tle(url: str, *, celestrak: bool) -> str:
+def _download_tle(url: str) -> str:
     try:
         response = requests.get(
             url,
-            params={"GROUP": "starlink", "FORMAT": "tle"} if celestrak else None,
             headers={"User-Agent": TLE_USER_AGENT},
             timeout=TLE_REQUEST_TIMEOUT_SECONDS,
         )
@@ -143,6 +187,72 @@ def _download_tle(url: str, *, celestrak: bool) -> str:
     return text
 
 
+OMM_REQUIRED_FIELDS = frozenset(
+    {
+        "OBJECT_NAME",
+        "OBJECT_ID",
+        "CENTER_NAME",
+        "REF_FRAME",
+        "TIME_SYSTEM",
+        "MEAN_ELEMENT_THEORY",
+        "EPOCH",
+        "MEAN_MOTION",
+        "ECCENTRICITY",
+        "INCLINATION",
+        "RA_OF_ASC_NODE",
+        "ARG_OF_PERICENTER",
+        "MEAN_ANOMALY",
+        "EPHEMERIS_TYPE",
+        "CLASSIFICATION_TYPE",
+        "NORAD_CAT_ID",
+        "ELEMENT_SET_NO",
+        "REV_AT_EPOCH",
+        "BSTAR",
+        "MEAN_MOTION_DOT",
+        "MEAN_MOTION_DDOT",
+    }
+)
+
+
+def validate_omm_catalog(records: Any) -> list[dict[str, Any]]:
+    """Validate required OMM fields before caching or propagating a catalog."""
+    if not isinstance(records, list) or not records:
+        raise DataUnavailableError("CelesTrak returned an empty or invalid OMM catalog.")
+    validated: list[dict[str, Any]] = []
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            raise DataUnavailableError(f"OMM catalog record {index + 1} is not an object.")
+        missing = OMM_REQUIRED_FIELDS.difference(record)
+        if missing:
+            raise DataUnavailableError(
+                f"OMM catalog record {index + 1} is missing fields: "
+                f"{', '.join(sorted(missing))}."
+            )
+        validated.append(record)
+    return validated
+
+
+def _download_celestrak_omm() -> list[dict[str, Any]]:
+    """Download modern OMM JSON rather than the legacy five-digit TLE format."""
+    try:
+        response = requests.get(
+            STARLINK_OMM_URL,
+            params={"GROUP": "starlink", "FORMAT": "json"},
+            headers={"User-Agent": TLE_USER_AGENT},
+            timeout=TLE_REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        return validate_omm_catalog(response.json())
+    except requests.RequestException as exc:
+        raise DataUnavailableError(
+            f"Starlink orbital OMM data unavailable from CelesTrak: {exc}"
+        ) from exc
+    except (ValueError, TypeError) as exc:
+        raise DataUnavailableError(
+            f"CelesTrak returned invalid Starlink OMM JSON: {exc}"
+        ) from exc
+
+
 def fetch_starlink_tle(
     *,
     cache_path: str | Path | None = None,
@@ -150,10 +260,10 @@ def fetch_starlink_tle(
     refresh_interval: timedelta = TLE_REFRESH_INTERVAL,
     max_cached_age: timedelta = MAX_CACHED_TLE_AGE,
 ) -> dict[str, str]:
-    """Reuse a validated local catalog and refresh CelesTrak at most every two hours.
+    """Reuse a validated local catalog and refresh orbital data at most every two hours.
 
-    The Hugging Face Parquet mirror is primary; CelesTrak is the fallback source.
-    A recent valid cache is returned when both sources fail.
+    The Hugging Face Parquet TLE mirror is primary; CelesTrak OMM JSON is the
+    modern-format fallback. A recent valid cache is returned if both fail.
     """
     current_time = now or datetime.now(timezone.utc)
     if current_time.tzinfo is None:
@@ -169,14 +279,19 @@ def fetch_starlink_tle(
             else None
         )
         refresh_state = _read_refresh_state(path)
-        last_attempt = (
-            datetime.fromisoformat(refresh_state["last_attempt_utc"])
-            if refresh_state
+        mirror_attempt = (
+            datetime.fromisoformat(refresh_state["mirror_attempt_utc"])
+            if refresh_state and refresh_state.get("mirror_attempt_utc")
             else datetime.fromisoformat(cached["fetched_at_utc"])
-            if cached
+            if cached and not refresh_state
             else None
         )
-        if last_attempt and current_time - last_attempt < refresh_interval:
+        celestrak_attempt = (
+            datetime.fromisoformat(refresh_state["celestrak_attempt_utc"])
+            if refresh_state and refresh_state.get("celestrak_attempt_utc")
+            else None
+        )
+        if mirror_attempt and current_time - mirror_attempt < refresh_interval:
             if cached and cache_age is not None and cache_age <= max_cached_age:
                 status = "cached" if cache_age < refresh_interval else "stale"
                 return {
@@ -188,36 +303,56 @@ def fetch_starlink_tle(
                 raise DataUnavailableError(
                     f"{refresh_state['error']} (refresh is throttled for two hours after each attempt)"
                 )
+            raise DataUnavailableError(
+                "Starlink orbital catalog refresh is throttled after the recent mirror attempt."
+            )
 
         refresh_errors: list[str] = []
         downloaded: dict[str, str] | None = None
+        attempted_mirror = False
         mirror_url = os.environ.get(TLE_MIRROR_URL_ENV, STARLINK_PARQUET_URL).strip()
         parsed_url = urlparse(mirror_url)
         if parsed_url.scheme != "https" or not parsed_url.netloc:
             refresh_errors.append("Configured TLE mirror must be a direct HTTPS URL.")
         else:
+            attempted_mirror = True
             try:
-                text = _download_tle(mirror_url, celestrak=False)
+                text = _download_tle(mirror_url)
                 downloaded = {
                     "text": text,
+                    "format": "tle",
                     "fetched_at_utc": current_time.replace(microsecond=0).isoformat(),
                     "source": mirror_url,
                 }
             except DataUnavailableError as exc:
                 refresh_errors.append(str(exc))
 
-        if downloaded is None:
+        attempted_celestrak = False
+        if downloaded is None and (
+            celestrak_attempt is None
+            or current_time - celestrak_attempt >= refresh_interval
+        ):
+            attempted_celestrak = True
             try:
-                text = _download_tle(STARLINK_TLE_URL, celestrak=True)
+                records = _download_celestrak_omm()
                 downloaded = {
-                    "text": text,
+                    "format": "omm",
+                    "omm_records": records,
                     "fetched_at_utc": current_time.replace(microsecond=0).isoformat(),
-                    "source": "CelesTrak",
+                    "source": "CelesTrak OMM JSON",
                 }
             except DataUnavailableError as exc:
                 refresh_errors.append(str(exc))
+        elif downloaded is None and celestrak_attempt is not None:
+            refresh_errors.append(
+                "CelesTrak OMM refresh is throttled for two hours after its last attempt."
+            )
 
         refresh_error = "; ".join(refresh_errors)
+        if attempted_mirror:
+            mirror_attempt = current_time
+        if attempted_celestrak:
+            celestrak_attempt = current_time
 
         if (
             downloaded is None
@@ -225,12 +360,12 @@ def fetch_starlink_tle(
             and cache_age is not None
             and cache_age <= max_cached_age
         ):
-            _atomic_write_json(
-                path.with_name(f"{path.name}.state"),
-                {
-                    "last_attempt_utc": current_time.replace(microsecond=0).isoformat(),
-                    "error": refresh_error,
-                },
+            _write_refresh_state(
+                path,
+                now=current_time,
+                mirror_attempt=mirror_attempt,
+                celestrak_attempt=celestrak_attempt,
+                error=refresh_error,
             )
             return {
                 **cached,
@@ -240,29 +375,31 @@ def fetch_starlink_tle(
 
         if downloaded is not None:
             _write_tle_cache(path, downloaded)
-            _atomic_write_json(
-                path.with_name(f"{path.name}.state"),
-                {
-                    "last_attempt_utc": current_time.replace(microsecond=0).isoformat(),
-                    "error": "",
-                },
+            _write_refresh_state(
+                path,
+                now=current_time,
+                mirror_attempt=mirror_attempt,
+                celestrak_attempt=celestrak_attempt,
+                error="",
             )
             return {**downloaded, "cache_status": "updated", "refresh_error": ""}
 
-        _atomic_write_json(
-            path.with_name(f"{path.name}.state"),
-            {
-                "last_attempt_utc": current_time.replace(microsecond=0).isoformat(),
-                "error": refresh_error,
-            },
+        _write_refresh_state(
+            path,
+            now=current_time,
+            mirror_attempt=mirror_attempt,
+            celestrak_attempt=celestrak_attempt,
+            error=refresh_error,
         )
 
         if cached:
             refresh_error = (
-                f"{refresh_error}; cached TLE is {cache_age} old, exceeding "
+                f"{refresh_error}; cached orbital elements are {cache_age} old, exceeding "
                 f"the {max_cached_age} maximum"
             )
-        raise DataUnavailableError(refresh_error or "No usable Starlink TLE catalog is available.")
+        raise DataUnavailableError(
+            refresh_error or "No usable Starlink orbital-element catalog is available."
+        )
 
 
 def parse_tle_catalog(tle_text: str) -> list[TLERecord]:
@@ -432,7 +569,8 @@ def predict_starlink_visibility(
     horizon_azimuths_deg: list[float],
     horizon_angles_deg: list[float],
     *,
-    tle_text: str,
+    tle_text: str | None = None,
+    omm_records: list[dict[str, Any]] | None = None,
     start_time: datetime | None = None,
     duration_hours: int = 24,
     sample_interval_minutes: int = 5,
@@ -453,19 +591,32 @@ def predict_starlink_visibility(
     timescale = load.timescale(builtin=True)
     skyfield_times = timescale.from_datetimes(sample_times)
     observer = wgs84.latlon(latitude, longitude, elevation_m=elevation_m)
+    if (tle_text is None) == (omm_records is None):
+        raise ValueError("Provide exactly one of tle_text or omm_records.")
+    satellite_inputs = (
+        [(record.name, record) for record in parse_tle_catalog(tle_text)]
+        if tle_text is not None
+        else [
+            (str(record["OBJECT_NAME"]), record)
+            for record in validate_omm_catalog(omm_records)
+        ]
+    )
     tracks: list[dict[str, Any]] = []
-    for record in parse_tle_catalog(tle_text):
+    for name, record in satellite_inputs:
         try:
-            satellite = EarthSatellite(record.line1, record.line2, record.name, timescale)
+            if isinstance(record, TLERecord):
+                satellite = EarthSatellite(record.line1, record.line2, record.name, timescale)
+            else:
+                satellite = EarthSatellite.from_omm(timescale, record)
             topocentric = (satellite - observer).at(skyfield_times)
             altitudes, azimuths, _ = topocentric.altaz()
-        except (ValueError, TypeError) as exc:
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
             raise DataUnavailableError(
-                f"Could not propagate TLE for {record.name}: {exc}"
+                f"Could not propagate orbital elements for {name}: {exc}"
             ) from exc
         tracks.append(
             {
-                "name": record.name,
+                "name": name,
                 "elevations_deg": altitudes.degrees.tolist(),
                 "azimuths_deg": azimuths.degrees.tolist(),
             }

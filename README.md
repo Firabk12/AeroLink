@@ -4,7 +4,7 @@ A terrain- and weather-aware LEO connectivity risk simulator for clinics and
 disaster-response sites. This repository currently contains the first runnable
 dashboard milestone: live Open-Meteo elevation and weather data, an obstruction
 profile, four nearby placement comparisons, a seven-day risk timeline, and CSV
-export. It also retrieves Starlink TLEs from CelesTrak and calculates
+export. It also retrieves Starlink orbital elements from public providers and calculates
 terrain-masked visibility for the next 24 hours with Skyfield.
 
 ## Run it locally
@@ -51,10 +51,11 @@ exports.
 
 The dashboard combines terrain risk, weather risk, and coverage-gap risk using
 the requested weights: `0.55`, `0.35`, and `0.10`. Weather and elevation are
-fetched live. Current Starlink general-perturbations TLEs are fetched from
-CelesTrak and propagated in Skyfield at five-minute intervals for the next 24
-hours. AeroLink refreshes the Hugging Face Parquet mirror first, falls back to
-CelesTrak if that mirror is unavailable, and retains a local validated catalog.
+fetched live. Starlink elements are propagated in Skyfield at five-minute
+intervals for the next 24 hours. AeroLink refreshes the Hugging Face Parquet
+TLE mirror first, then falls back
+to CelesTrak's JSON OMM format rather than legacy TLE, and retains a local
+validated catalog.
 A sample counts as visible only when it clears both the 25-degree
 minimum operating elevation and the sampled terrain horizon. The hourly
 coverage-gap component is the fraction of samples without any visible
@@ -62,7 +63,7 @@ satellite. Beyond the 24-hour orbital window, that component remains the
 clearly disclosed neutral assumption of 50/100.
 
 This is a planning estimate, not a prediction or guarantee of satellite
-availability. TLE uncertainty, antenna performance, network scheduling,
+availability. Orbital element age and uncertainty, antenna performance, network scheduling,
 buildings, and local obstructions are not modeled.
 
 Terrain is sampled in 12 directions at three distances, and the horizon chart
@@ -75,12 +76,12 @@ proxies, not a calibrated link budget or full ITU-R P.618 calculation.
 
 The CSV includes hourly forecast values, score components, coordinate,
 generation time, and the current model assumptions. Weather forecasts are
-cached in memory for 30 minutes, terrain for 24 hours, and TLE catalogs for
-two hours while the Streamlit process is running. TLE catalogs are also saved
+cached in memory for 30 minutes, terrain for 24 hours, and orbital catalogs for
+two hours while the Streamlit process is running. Catalogs are also saved
 to `~/.cache/aerolink/starlink-tle.json` (override with
 `AEROLINK_TLE_CACHE`) and are not requested from CelesTrak more than once per
-two hours. If both TLE sources are unavailable, AeroLink uses the last valid
-local catalog for up to five days and shows a stale-data warning.
+two hours. If both orbital-element sources are unavailable, AeroLink uses the
+last valid local catalog for up to five days and shows a stale-data warning.
 `AEROLINK_TLE_MIRROR_URL` can override the default direct Hugging Face Parquet
 URL; AeroLink validates its required `name`, `line1`, and `line2` columns
 before using the catalog.

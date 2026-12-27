@@ -192,9 +192,9 @@ with st.expander("About AeroLink · quick start · how to read this dashboard", 
             - Terrain is sampled in 12 directions at 250 m, 750 m, and 1.5 km.
             - Weather uses forecast rain/cloud data and a simplified band-specific
               attenuation proxy, not a calibrated radio link budget.
-            - Orbital passes use current TLEs and five-minute samples when the feed
-              is available; beyond the 24-hour pass window the coverage component
-              uses a neutral placeholder.
+            - Orbital passes use current orbital elements and five-minute samples
+              when a feed is available; beyond the 24-hour pass window the
+              coverage component uses a neutral placeholder.
             - Buildings, dish hardware, network scheduling, and real service
               availability are not modeled. Placement candidates share weather
               and coverage inputs; they are not separate pass predictions.
@@ -287,7 +287,7 @@ band = st.sidebar.selectbox(
     ["Ka (20 GHz)", "Ku (12 GHz)"],
     help="Select the representative frequency used by the simplified rain attenuation estimate.",
 )
-st.sidebar.caption("The animated satellite is decorative; orbital paths are shown only when live TLE data are available.")
+st.sidebar.caption("The animated satellite is decorative; orbital paths are shown only when live orbital data are available.")
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -313,6 +313,7 @@ def cached_orbital_visibility(
     azimuths: list[float],
     horizons: list[float],
     tle_text: str,
+    omm_records: list[dict] | None,
     start_utc: str,
 ) -> dict:
     return predict_starlink_visibility(
@@ -321,7 +322,8 @@ def cached_orbital_visibility(
         elevation_m,
         azimuths,
         horizons,
-        tle_text=tle_text,
+        tle_text=tle_text or None,
+        omm_records=omm_records,
         start_time=datetime.fromisoformat(start_utc),
     )
 
@@ -354,7 +356,8 @@ try:
             float(center_profile["site_elevation_m"]),
             center_profile["azimuths"],
             center_profile["horizon_angles_deg"],
-            tle_catalog["text"],
+            tle_catalog.get("text", ""),
+            tle_catalog.get("omm_records"),
             orbital_start.isoformat(),
         )
 except DataUnavailableError as exc:
@@ -416,7 +419,7 @@ current = next_24h.iloc[0]
 
 st.warning(
     "Planning estimate only—not a guarantee of satellite availability. "
-    "Passes use current two-line elements, five-minute samples, a 25° minimum "
+    "Passes use current orbital elements, five-minute samples, a 25° minimum "
     "elevation and the sampled terrain horizon."
 )
 if orbital_error:
@@ -426,16 +429,16 @@ if orbital_error:
     )
 elif orbital:
     st.caption(
-        f"Propagated {orbital['catalog_satellite_count']:,} Starlink TLEs · "
-        f"TLE {tle_catalog['cache_status']} from {tle_catalog['source']} · "
+        f"Propagated {orbital['catalog_satellite_count']:,} Starlink objects · "
+        f"Elements {tle_catalog['cache_status']} from {tle_catalog['source']} · "
         f"catalog fetched {tle_catalog['fetched_at_utc']} · "
         f"{orbital['sample_interval_minutes']}-minute sampling."
     )
     if tle_catalog["cache_status"] == "stale":
         st.warning(
-            "Neither the Hugging Face mirror nor CelesTrak could refresh the catalog. "
+            "Neither the Hugging Face mirror nor CelesTrak OMM could refresh the catalog. "
             "AeroLink is using the "
-            f"last valid cached TLE (up to five days old): {tle_catalog['refresh_error']}"
+            f"last valid cached orbital catalog (up to five days old): {tle_catalog['refresh_error']}"
         )
 
 metric_columns = st.columns(4)
