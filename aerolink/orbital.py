@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -16,8 +17,10 @@ from urllib.parse import urlparse
 
 import requests
 import pandas as pd
+import numpy as np
 from pyarrow import ArrowException
 from skyfield.api import EarthSatellite, load, wgs84
+from skyfield.framelib import itrs
 
 from aerolink.data import DataUnavailableError
 from aerolink.model import MIN_OPERATING_ELEVATION_DEG
@@ -477,7 +480,7 @@ def horizon_at_azimuth(
 
 def summarize_visible_tracks(
     sample_times: list[datetime],
-    satellite_tracks: list[dict[str, Any]],
+    satellite_tracks: Iterable[dict[str, Any]],
     horizon_azimuths_deg: list[float],
     horizon_angles_deg: list[float],
     *,
@@ -610,9 +613,45 @@ def predict_starlink_visibility(
     duration_hours: int = 24,
     sample_interval_minutes: int = 5,
 ) -> dict[str, Any]:
-    """Propagate the catalog and find above-terrain visibility for 24 hours."""
+    """Propagate the catalog and find above-terrain visibility for one site."""
+    result = predict_starlink_visibility_for_sites(
+        [
+            {
+                "name": "site",
+                "latitude": latitude,
+                "longitude": longitude,
+                "elevation_m": elevation_m,
+                "horizon_azimuths_deg": horizon_azimuths_deg,
+                "horizon_angles_deg": horizon_angles_deg,
+            }
+        ],
+        tle_text=tle_text,
+        omm_records=omm_records,
+        start_time=start_time,
+        duration_hours=duration_hours,
+        sample_interval_minutes=sample_interval_minutes,
+    )
+    return result["site"]
+
+
+def predict_starlink_visibility_for_sites(
+    sites: list[dict[str, Any]],
+    *,
+    tle_text: str | None = None,
+    omm_records: list[dict[str, Any]] | None = None,
+    start_time: datetime | None = None,
+    duration_hours: int = 24,
+    sample_interval_minutes: int = 5,
+) -> dict[str, dict[str, Any]]:
+    """Predict terrain-masked visibility for multiple sites in one propagation.
+
+    Satellite positions are propagated once and reused for every observer,
+    keeping nearby placement comparisons both independent and efficient.
+    """
     if duration_hours <= 0 or sample_interval_minutes <= 0:
         raise ValueError("Duration and sample interval must be positive.")
+    if not sites:
+        raise ValueError("At least one observer site is required.")
     start = start_time or datetime.now(timezone.utc)
     if start.tzinfo is None:
         raise ValueError("Start time must include a timezone.")
@@ -622,10 +661,11 @@ def predict_starlink_visibility(
         start + timedelta(minutes=index * sample_interval_minutes)
         for index in range(sample_count)
     ]
+    if not sample_times:
+        raise ValueError("Duration must include at least one orbital sample.")
 
     timescale = load.timescale(builtin=True)
     skyfield_times = timescale.from_datetimes(sample_times)
-    observer = wgs84.latlon(latitude, longitude, elevation_m=elevation_m)
     if (tle_text is None) == (omm_records is None):
         raise ValueError("Provide exactly one of tle_text or omm_records.")
     satellite_inputs = (
@@ -636,36 +676,91 @@ def predict_starlink_visibility(
             for record in validate_omm_catalog(omm_records)
         ]
     )
-    tracks: list[dict[str, Any]] = []
+    prepared_sites = []
+    site_names: set[str] = set()
+    for site in sites:
+        try:
+            name = str(site["name"])
+            latitude = float(site["latitude"])
+            longitude = float(site["longitude"])
+            elevation_m = float(site["elevation_m"])
+            horizon_azimuths = site["horizon_azimuths_deg"]
+            horizon_angles = site["horizon_angles_deg"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid observer site specification: {exc}") from exc
+        if name in site_names:
+            raise ValueError(f"Observer site names must be unique: {name}.")
+        site_names.add(name)
+        observer = wgs84.latlon(latitude, longitude, elevation_m=elevation_m)
+        observer_xyz = observer.at(skyfield_times).frame_xyz(itrs).km
+        phi = np.radians(latitude)
+        lam = np.radians(longitude)
+        prepared_sites.append(
+            {
+                "name": name,
+                "observer_xyz": observer_xyz,
+                "east_axis": np.array([-np.sin(lam), np.cos(lam), 0.0]),
+                "north_axis": np.array(
+                    [
+                        -np.sin(phi) * np.cos(lam),
+                        -np.sin(phi) * np.sin(lam),
+                        np.cos(phi),
+                    ]
+                ),
+                "up_axis": np.array(
+                    [
+                        np.cos(phi) * np.cos(lam),
+                        np.cos(phi) * np.sin(lam),
+                        np.sin(phi),
+                    ]
+                ),
+                "horizon_azimuths_deg": horizon_azimuths,
+                "horizon_angles_deg": horizon_angles,
+            }
+        )
+
+    propagated_positions: list[tuple[str, np.ndarray]] = []
     for name, record in satellite_inputs:
         try:
             if isinstance(record, TLERecord):
                 satellite = EarthSatellite(record.line1, record.line2, record.name, timescale)
             else:
                 satellite = EarthSatellite.from_omm(timescale, record)
-            topocentric = (satellite - observer).at(skyfield_times)
-            altitudes, azimuths, _ = topocentric.altaz()
+            satellite_xyz = satellite.at(skyfield_times).frame_xyz(itrs).km
         except (KeyError, ValueError, TypeError, OverflowError) as exc:
             raise DataUnavailableError(
                 f"Could not propagate orbital elements for {name}: {exc}"
             ) from exc
-        tracks.append(
-            {
-                "name": name,
-                "elevations_deg": altitudes.degrees.tolist(),
-                "azimuths_deg": azimuths.degrees.tolist(),
-            }
-        )
+        propagated_positions.append((name, satellite_xyz))
 
-    result = summarize_visible_tracks(
-        sample_times,
-        tracks,
-        horizon_azimuths_deg,
-        horizon_angles_deg,
-        sample_interval_minutes=sample_interval_minutes,
-    )
-    result["sample_interval_minutes"] = sample_interval_minutes
-    result["catalog_satellite_count"] = len(tracks)
-    result["start_utc"] = sample_times[0].isoformat()
-    result["end_utc"] = (sample_times[-1] + timedelta(minutes=sample_interval_minutes)).isoformat()
-    return result
+    results: dict[str, dict[str, Any]] = {}
+    for site in prepared_sites:
+        def site_tracks():
+            for satellite_name, satellite_xyz in propagated_positions:
+                delta = satellite_xyz - site["observer_xyz"]
+                east = site["east_axis"] @ delta
+                north = site["north_axis"] @ delta
+                up = site["up_axis"] @ delta
+                elevations = np.degrees(np.arctan2(up, np.hypot(east, north)))
+                azimuths = np.degrees(np.arctan2(east, north)) % 360.0
+                yield {
+                    "name": satellite_name,
+                    "elevations_deg": elevations.tolist(),
+                    "azimuths_deg": azimuths.tolist(),
+                }
+
+        result = summarize_visible_tracks(
+            sample_times,
+            site_tracks(),
+            site["horizon_azimuths_deg"],
+            site["horizon_angles_deg"],
+            sample_interval_minutes=sample_interval_minutes,
+        )
+        result["sample_interval_minutes"] = sample_interval_minutes
+        result["catalog_satellite_count"] = len(propagated_positions)
+        result["start_utc"] = sample_times[0].isoformat()
+        result["end_utc"] = (
+            sample_times[-1] + timedelta(minutes=sample_interval_minutes)
+        ).isoformat()
+        results[site["name"]] = result
+    return results

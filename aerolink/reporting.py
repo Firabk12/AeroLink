@@ -209,8 +209,9 @@ def generate_site_report(
                 "all local obstructions. Orbital coverage is sampled every five "
                 "minutes with current orbital elements and a 25° minimum elevation; the "
                 "coverage-gap score is a sampled planning estimate, not a service "
-                "availability guarantee. Placement scoring assumes the same "
-                "forecast weather at all candidate positions and does not account "
+                "availability guarantee. Every candidate position has its own "
+                "terrain-masked orbital calculation; placement scoring assumes "
+                "the same forecast weather at all candidates and does not account "
                 "for property boundaries, cable routes, power, or installation constraints.",
                 styles["BodyText"],
             ),

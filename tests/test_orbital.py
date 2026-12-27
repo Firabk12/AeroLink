@@ -17,6 +17,7 @@ from aerolink.orbital import (
     parse_tle_catalog,
     summarize_visible_tracks,
     predict_starlink_visibility,
+    predict_starlink_visibility_for_sites,
 )
 
 SAMPLE_TLE = (
@@ -171,6 +172,38 @@ class OrbitalTests(unittest.TestCase):
         )
         self.assertEqual(result["catalog_satellite_count"], 1)
         self.assertEqual(len(result["hourly"]), 1)
+
+    def test_multi_site_prediction_uses_each_site_terrain_horizon(self):
+        start = datetime(2020, 12, 9, 13, tzinfo=timezone.utc)
+        common_site = {
+            "latitude": 27.7,
+            "longitude": 85.3,
+            "elevation_m": 1000,
+            "horizon_azimuths_deg": list(range(0, 360, 30)),
+        }
+        results = predict_starlink_visibility_for_sites(
+            [
+                {
+                    **common_site,
+                    "name": "Open",
+                    "horizon_angles_deg": [0.0] * 12,
+                },
+                {
+                    **common_site,
+                    "name": "Blocked",
+                    "horizon_angles_deg": [89.0] * 12,
+                },
+            ],
+            omm_records=[SAMPLE_OMM],
+            start_time=start,
+            duration_hours=24,
+        )
+
+        self.assertEqual(set(results), {"Open", "Blocked"})
+        self.assertGreater(len(results["Open"]["passes"]), 0)
+        self.assertEqual(results["Blocked"]["passes"], [])
+        self.assertEqual(results["Open"]["catalog_satellite_count"], 1)
+        self.assertEqual(results["Blocked"]["catalog_satellite_count"], 1)
 
     @patch("aerolink.orbital.requests.get")
     @patch.dict("os.environ", {"AEROLINK_TLE_MIRROR_URL": "https://example.org/starlink.tle"})

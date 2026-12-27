@@ -27,7 +27,10 @@ from aerolink.model import (
     terrain_risk_score,
 )
 from aerolink.map_utils import clicked_coordinates
-from aerolink.orbital import fetch_starlink_tle, predict_starlink_visibility
+from aerolink.orbital import (
+    fetch_starlink_tle,
+    predict_starlink_visibility_for_sites,
+)
 from aerolink.reporting import generate_site_report
 
 
@@ -197,11 +200,15 @@ with st.expander("About AeroLink · quick start · how to read this dashboard", 
             - Orbital passes use current orbital elements and five-minute samples
               when a feed is available; beyond the 24-hour pass window the
               coverage component uses a neutral placeholder.
+            - Each placement candidate gets its own orbital visibility and
+              terrain-mask calculation; candidates share the selected site's
+              forecast weather because the offsets are only 100 m apart.
             - The terrain radar shows sampled paths for up to 12 satellites;
               the timeline shows up to 12 strong terrain-visible pass windows.
             - Buildings, dish hardware, network scheduling, and real service
-              availability are not modeled. Placement candidates share weather
-              and coverage inputs; they are not separate pass predictions.
+              availability are not modeled. Each placement candidate gets its
+              own terrain-masked orbital prediction; nearby sites share the
+              selected site's weather forecast.
             """
         )
 
@@ -291,7 +298,10 @@ band = st.sidebar.selectbox(
     ["Ka (20 GHz)", "Ku (12 GHz)"],
     help="Select the representative frequency used by the simplified rain attenuation estimate.",
 )
-st.sidebar.caption("The animated satellite is decorative; orbital paths are shown only when live orbital data are available.")
+st.sidebar.caption(
+    "The animated satellite is decorative; predicted paths and placement "
+    "visibility are calculated only when orbital data are available."
+)
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -310,22 +320,14 @@ def cached_tle_catalog() -> dict:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def cached_orbital_visibility(
-    lat: float,
-    lon: float,
-    elevation_m: float,
-    azimuths: list[float],
-    horizons: list[float],
+def cached_orbital_visibility_for_sites(
+    sites: list[dict],
     tle_text: str,
     omm_records: list[dict] | None,
     start_utc: str,
 ) -> dict:
-    return predict_starlink_visibility(
-        lat,
-        lon,
-        elevation_m,
-        azimuths,
-        horizons,
+    return predict_starlink_visibility_for_sites(
+        sites,
         tle_text=tle_text or None,
         omm_records=omm_records,
         start_time=datetime.fromisoformat(start_utc),
@@ -343,7 +345,9 @@ except DataUnavailableError as exc:
     st.stop()
 
 center_profile = profiles["Center"]
+placement_sites = terrain_candidates(site)
 orbital = None
+orbital_by_site: dict[str, dict] = {}
 orbital_error = None
 now_utc = datetime.now(timezone.utc)
 orbital_start = now_utc.replace(
@@ -354,16 +358,24 @@ orbital_start = now_utc.replace(
 try:
     with st.spinner("Propagating Starlink orbits and masking terrain..."):
         tle_catalog = cached_tle_catalog()
-        orbital = cached_orbital_visibility(
-            site.latitude,
-            site.longitude,
-            float(center_profile["site_elevation_m"]),
-            center_profile["azimuths"],
-            center_profile["horizon_angles_deg"],
+        site_orbit_inputs = [
+            {
+                "name": candidate.name,
+                "latitude": candidate.latitude,
+                "longitude": candidate.longitude,
+                "elevation_m": float(profiles[candidate.name]["site_elevation_m"]),
+                "horizon_azimuths_deg": profiles[candidate.name]["azimuths"],
+                "horizon_angles_deg": profiles[candidate.name]["horizon_angles_deg"],
+            }
+            for candidate in placement_sites
+        ]
+        orbital_by_site = cached_orbital_visibility_for_sites(
+            site_orbit_inputs,
             tle_catalog.get("text", ""),
             tle_catalog.get("omm_records"),
             orbital_start.isoformat(),
         )
+        orbital = orbital_by_site["Center"]
 except DataUnavailableError as exc:
     orbital_error = str(exc)
 
@@ -717,13 +729,28 @@ with week_col:
 
 st.subheader("Placement comparison")
 placement_rows = []
-for candidate in terrain_candidates(site):
+placement_hour = pd.Timestamp(current["time_utc"]).floor("h")
+for candidate in placement_sites:
     profile = profiles[candidate.name]
     risk = terrain_risk_score(profile["horizon_angles_deg"])
+    candidate_orbital = orbital_by_site.get(candidate.name)
+    candidate_orbit_hour = next(
+        (
+            item
+            for item in candidate_orbital["hourly"]
+            if pd.Timestamp(item["time_utc"]) == placement_hour
+        ),
+        None,
+    ) if candidate_orbital else None
+    candidate_coverage_risk = (
+        candidate_orbit_hour["coverage_gap_risk"]
+        if candidate_orbit_hour
+        else COVERAGE_GAP_PLACEHOLDER
+    )
     candidate_score = resilience_score(
         risk,
         float(current["weather_risk"]),
-        float(current["coverage_gap_risk"]),
+        float(candidate_coverage_risk),
     )
     placement_rows.append(
         {
@@ -731,7 +758,12 @@ for candidate in terrain_candidates(site):
             "Coordinates": f"{candidate.latitude:.5f}, {candidate.longitude:.5f}",
             "Terrain risk": risk,
             "Weather risk": float(current["weather_risk"]),
-            "Coverage-gap risk": float(current["coverage_gap_risk"]),
+            "Coverage-gap risk": float(candidate_coverage_risk),
+            "Mean visible satellites": (
+                candidate_orbit_hour["mean_visible_satellites"]
+                if candidate_orbit_hour
+                else None
+            ),
             "Resilience score": candidate_score,
             "Risk reduction vs center": round(
                 candidate_score
@@ -752,13 +784,14 @@ recommended = placements.iloc[0]
 st.info(
     f"Best sampled placement: **{recommended['Placement']}** "
     f"({recommended['Coordinates']}). Composite resilience includes terrain, "
-    "the same forecast weather, and the site's coverage-gap estimate. Candidate "
-    "positions do not yet have independent orbital propagation."
+    "the selected site's forecast weather, and orbital coverage calculated at "
+    "that candidate's coordinates and terrain horizon."
 )
 st.caption(
-    "Placement scores use each candidate's terrain profile with shared weather "
-    "and site coverage-gap components. They are planning comparisons, not "
-    "independent satellite-availability predictions."
+        "Each candidate has an independent 24-hour orbital visibility calculation "
+        "with its own elevation and terrain horizon. Candidates share the selected "
+        "site's weather forecast; the 100 m offsets are too close for meaningful "
+        "weather variation at this forecast resolution."
 )
 
 if orbital:

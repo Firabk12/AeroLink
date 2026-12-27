@@ -72,6 +72,11 @@ buildings, and local obstructions are not modeled.
 Terrain is sampled in 12 directions at three distances, and the horizon chart
 shows the maximum sampled obstruction angle per direction. Placement
 alternatives are 100 m north, east, south, and west of the entered coordinate.
+Every candidate's 24-hour orbital visibility is calculated independently using
+its own coordinates, site elevation, and terrain horizon. To keep comparisons
+efficient, satellite positions are propagated once and reused for all candidate
+observers. Candidate sites share the selected location's weather forecast
+because they are only 100 m apart.
 Weather impact now uses representative Ku (12 GHz) or Ka (20 GHz)
 rain-specific attenuation coefficients, a fixed rain-path assumption, and
 cloud cover. Select the band in the sidebar. These estimates are transparent
@@ -90,16 +95,14 @@ URL; AeroLink validates its required `name`, `line1`, and `line2` columns
 before using the catalog.
 The PDF export includes the selected site, score components, sampled terrain
 horizon, placement comparison, next-24-hour forecast, source timestamps, and
-model limitations. Placement scores combine each candidate's terrain with
-the site's shared current weather and coverage-gap components; independent
-orbital calculations at every candidate are not yet performed.
+model limitations. Placement scores combine each candidate's terrain and
+independent orbital coverage with the site's shared current weather forecast.
 
 ## Next milestones
 
 1. Extend orbital propagation to all seven forecast days and cache inputs in
    SQLite.
-2. Add independent orbital calculations for each placement and improve weather
-   attenuation with pass-specific slant paths.
+2. Improve weather attenuation with pass-specific slant paths.
 3. Add deployment guidance.
 
 ## Tests
