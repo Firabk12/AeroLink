@@ -20,12 +20,14 @@ from aerolink.data import (
 from aerolink.model import (
     COVERAGE_GAP_PLACEHOLDER,
     classify_resilience,
+    rain_attenuation_db,
     rain_weather_risk,
     resilience_score,
     terrain_risk_score,
 )
 from aerolink.map_utils import clicked_coordinates
 from aerolink.orbital import fetch_starlink_tle, predict_starlink_visibility
+from aerolink.reporting import generate_site_report
 
 
 st.set_page_config(page_title="AeroLink", layout="wide")
@@ -105,6 +107,7 @@ longitude = st.sidebar.number_input(
     key="longitude",
 )
 site_name = st.sidebar.text_input("Site name", value="Planning site")
+band = st.sidebar.selectbox("Radio band assumption", ["Ka (20 GHz)", "Ku (12 GHz)"])
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -185,6 +188,7 @@ for index, forecast_time in enumerate(hourly["time"]):
     weather_risk = rain_weather_risk(
         float(hourly["precipitation"][index] or 0.0),
         float(hourly["cloud_cover"][index] or 0.0),
+        band=band,
     )
     forecast_hour = pd.to_datetime(forecast_time, utc=True).floor("h")
     orbit_hour = None
@@ -270,6 +274,14 @@ metric_columns[3].metric(
         if current["visible_satellites_mean"] is not None
         else "neutral placeholder"
     ),
+)
+current_attenuation = rain_attenuation_db(
+    float(current["precipitation_mm"]),
+    band=band,
+)
+st.caption(
+    f"Weather proxy: {current_attenuation:.2f} dB estimated rain attenuation "
+    f"at the 25° reference elevation ({band}); not a calibrated link budget."
 )
 
 st.subheader("Site overview")
@@ -370,15 +382,28 @@ placement_rows = []
 for candidate in terrain_candidates(site):
     profile = profiles[candidate.name]
     risk = terrain_risk_score(profile["horizon_angles_deg"])
-    candidate_score = resilience_score(risk, float(current["weather_risk"]))
+    candidate_score = resilience_score(
+        risk,
+        float(current["weather_risk"]),
+        float(current["coverage_gap_risk"]),
+    )
     placement_rows.append(
         {
             "Placement": candidate.name,
             "Coordinates": f"{candidate.latitude:.5f}, {candidate.longitude:.5f}",
             "Terrain risk": risk,
             "Weather risk": float(current["weather_risk"]),
+            "Coverage-gap risk": float(current["coverage_gap_risk"]),
             "Resilience score": candidate_score,
-            "Risk reduction vs center": round(terrain_risk - risk, 1),
+            "Risk reduction vs center": round(
+                candidate_score
+                - resilience_score(
+                    terrain_risk,
+                    float(current["weather_risk"]),
+                    float(current["coverage_gap_risk"]),
+                ),
+                1,
+            ),
         }
     )
 placements = pd.DataFrame(placement_rows).sort_values(
@@ -388,8 +413,14 @@ st.dataframe(placements, hide_index=True, use_container_width=True)
 recommended = placements.iloc[0]
 st.info(
     f"Best sampled placement: **{recommended['Placement']}** "
-    f"({recommended['Coordinates']}). The comparison reflects terrain only; "
-    "it does not account for property boundaries, obstructions, or orbital passes."
+    f"({recommended['Coordinates']}). Composite resilience includes terrain, "
+    "the same forecast weather, and the site's coverage-gap estimate. Candidate "
+    "positions do not yet have independent orbital propagation."
+)
+st.caption(
+    "Placement scores use each candidate's terrain profile with shared weather "
+    "and site coverage-gap components. They are planning comparisons, not "
+    "independent satellite-availability predictions."
 )
 
 if orbital:
@@ -422,4 +453,44 @@ st.download_button(
     data=export.to_csv(index=False).encode("utf-8"),
     file_name="aerolink-risk-forecast.csv",
     mime="text/csv",
+)
+
+report_forecast = [
+    {
+        "time_utc": row["time_utc"],
+        "precipitation_mm": float(row["precipitation_mm"]),
+        "cloud_cover_pct": float(row["cloud_cover_pct"]),
+        "weather_risk": float(row["weather_risk"]),
+        "resilience_score": float(row["resilience_score"]),
+        "risk_level": row["risk_level"],
+    }
+    for row in next_24h.to_dict(orient="records")
+]
+pdf_report = generate_site_report(
+    site_name=site.name,
+    latitude=site.latitude,
+    longitude=site.longitude,
+    generated_at_utc=generated_at,
+    score=float(current["resilience_score"]),
+    risk_level=str(current["risk_level"]),
+    terrain_risk=terrain_risk,
+    weather_risk=float(current["weather_risk"]),
+    coverage_gap_risk=float(current["coverage_gap_risk"]),
+    band=band,
+    weather_timestamp=forecast.get("fetched_at_utc", "unknown"),
+    terrain_timestamp=center_profile.get("fetched_at_utc", "unknown"),
+    orbital_source=tle_catalog["source"] if orbital else "Unavailable",
+    orbital_timestamp=tle_catalog["fetched_at_utc"] if orbital else "Unavailable",
+    precipitation_mm=float(current["precipitation_mm"]),
+    cloud_cover_pct=float(current["cloud_cover_pct"]),
+    horizon_azimuths=center_profile["azimuths"],
+    horizon_angles=center_profile["horizon_angles_deg"],
+    placements=placements.to_dict(orient="records"),
+    forecast_rows=report_forecast,
+)
+st.download_button(
+    "Download printable PDF site report",
+    data=pdf_report,
+    file_name="aerolink-site-report.pdf",
+    mime="application/pdf",
 )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import atan2, degrees
+from math import atan2, degrees, isfinite, sin, radians
 from typing import Iterable
 
 
@@ -23,17 +23,64 @@ def classify_resilience(score: float) -> str:
     return "Severe"
 
 
-def rain_weather_risk(precipitation_mm: float, cloud_cover_pct: float) -> float:
-    """Estimate weather risk from hourly rain and cloud cover (0-100)."""
-    rain = max(0.0, precipitation_mm)
-    clouds = min(100.0, max(0.0, cloud_cover_pct))
+RAIN_COEFFICIENTS = {
+    # Representative vertical-polarization approximations based on ITU-R P.838.
+    "Ku (12 GHz)": (0.0188, 1.217),
+    "Ka (20 GHz)": (0.0751, 1.099),
+}
+REFERENCE_ATTENUATION_DB = 18.0
+REFERENCE_RAIN_PATH_KM = 5.0
+RAIN_PATH_REDUCTION_FACTOR = 0.6
 
-    # A deliberately conservative Ka-band-inspired proxy, not a link budget:
-    # approximate attenuation over a fixed 10 km path and normalize at 18 dB.
-    estimated_attenuation_db = 10.0 * (0.12 * rain**1.1)
-    rain_risk = min(100.0, estimated_attenuation_db / 18.0 * 100.0)
+
+def rain_attenuation_db(
+    precipitation_mm: float,
+    *,
+    band: str = "Ka (20 GHz)",
+    elevation_deg: float = MIN_OPERATING_ELEVATION_DEG,
+    rain_path_km: float = REFERENCE_RAIN_PATH_KM,
+) -> float:
+    """Estimate slant-path rain attenuation with a compact P.838 proxy.
+
+    Open-Meteo precipitation (mm/h) is treated as rain rate. Coefficients,
+    path length, and reduction factor are assumptions, not a calibrated link
+    budget or a full ITU-R P.618 calculation.
+    """
+    if band not in RAIN_COEFFICIENTS:
+        raise ValueError(f"Unsupported radio band: {band}")
+    if not isfinite(precipitation_mm) or precipitation_mm < 0:
+        raise ValueError("Precipitation must be a finite non-negative value.")
+    if not isfinite(elevation_deg) or not 0 < elevation_deg <= 90:
+        raise ValueError("Elevation angle must be greater than 0 and at most 90 degrees.")
+    if not isfinite(rain_path_km) or rain_path_km <= 0:
+        raise ValueError("Rain path length must be a finite positive value.")
+    coefficient, exponent = RAIN_COEFFICIENTS[band]
+    specific_attenuation = coefficient * precipitation_mm**exponent
+    effective_slant_path_km = (
+        rain_path_km * RAIN_PATH_REDUCTION_FACTOR / sin(radians(elevation_deg))
+    )
+    return round(specific_attenuation * effective_slant_path_km, 2)
+
+
+def rain_weather_risk(
+    precipitation_mm: float,
+    cloud_cover_pct: float,
+    *,
+    band: str = "Ka (20 GHz)",
+    elevation_deg: float = MIN_OPERATING_ELEVATION_DEG,
+) -> float:
+    """Combine estimated rain attenuation and cloud impact into risk (0-100)."""
+    if not isfinite(cloud_cover_pct):
+        raise ValueError("Cloud cover must be finite.")
+    clouds = min(100.0, max(0.0, cloud_cover_pct))
+    attenuation = rain_attenuation_db(
+        precipitation_mm,
+        band=band,
+        elevation_deg=elevation_deg,
+    )
+    rain_risk = min(100.0, attenuation / REFERENCE_ATTENUATION_DB * 100.0)
     cloud_risk = clouds * 0.15
-    return round(min(100.0, max(rain_risk, cloud_risk)), 1)
+    return round(min(100.0, 0.85 * rain_risk + 0.15 * cloud_risk), 1)
 
 
 def resilience_score(

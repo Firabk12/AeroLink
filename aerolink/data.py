@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from math import atan2, cos, degrees, radians, sin
 from typing import Any
 
@@ -53,7 +54,12 @@ def fetch_forecast(latitude: float, longitude: float) -> dict[str, Any]:
     lengths = {len(hourly[key]) for key in required}
     if len(lengths) != 1 or not hourly["time"]:
         raise DataUnavailableError("Weather response contains inconsistent hourly data.")
-    return {"hourly": hourly, "timezone": payload.get("timezone", "UTC")}
+    return {
+        "hourly": hourly,
+        "timezone": payload.get("timezone", "UTC"),
+        "fetched_at_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "source": FORECAST_URL,
+    }
 
 
 def offset_site(site: Site, north_m: float = 0.0, east_m: float = 0.0) -> Site:
@@ -139,4 +145,8 @@ def fetch_terrain_profiles(sites: list[Site]) -> dict[str, dict[str, Any]]:
             horizons.append(max(angles, default=0.0))
         profile["azimuths"] = list(AZIMUTHS_DEG)
         profile["horizon_angles_deg"] = horizons
+        profile["fetched_at_utc"] = datetime.now(timezone.utc).replace(
+            microsecond=0
+        ).isoformat()
+        profile["source"] = ELEVATION_URL
     return grouped

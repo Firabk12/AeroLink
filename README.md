@@ -64,8 +64,10 @@ buildings, and local obstructions are not modeled.
 Terrain is sampled in 12 directions at three distances, and the horizon chart
 shows the maximum sampled obstruction angle per direction. Placement
 alternatives are 100 m north, east, south, and west of the entered coordinate.
-Weather impact is a transparent heuristic based on forecast precipitation and
-cloud cover, not a calibrated Ku/Ka link budget.
+Weather impact now uses representative Ku (12 GHz) or Ka (20 GHz)
+rain-specific attenuation coefficients, a fixed rain-path assumption, and
+cloud cover. Select the band in the sidebar. These estimates are transparent
+proxies, not a calibrated link budget or full ITU-R P.618 calculation.
 
 The CSV includes hourly forecast values, score components, coordinate,
 generation time, and the current model assumptions. Weather forecasts are
@@ -78,14 +80,19 @@ local catalog for up to five days and shows a stale-data warning.
 `AEROLINK_TLE_MIRROR_URL` can override the default direct Hugging Face Parquet
 URL; AeroLink validates its required `name`, `line1`, and `line2` columns
 before using the catalog.
+The PDF export includes the selected site, score components, sampled terrain
+horizon, placement comparison, next-24-hour forecast, source timestamps, and
+model limitations. Placement scores combine each candidate's terrain with
+the site's shared current weather and coverage-gap components; independent
+orbital calculations at every candidate are not yet performed.
 
 ## Next milestones
 
 1. Extend orbital propagation to all seven forecast days and cache inputs in
    SQLite.
-2. Improve weather attenuation and placement comparison with pass-specific
-   slant paths.
-3. Add PDF reports and deployment guidance.
+2. Add independent orbital calculations for each placement and improve weather
+   attenuation with pass-specific slant paths.
+3. Add deployment guidance.
 
 ## Tests
 
