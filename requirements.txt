@@ -1,6 +1,8 @@
 pandas>=2.1,<4
+folium>=0.16,<1
 pyarrow>=15,<25
 plotly>=5.18,<7
 requests>=2.31,<3
 skyfield>=1.49,<2
 streamlit>=1.32,<2
+streamlit-folium>=0.20,<1

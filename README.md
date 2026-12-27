@@ -38,6 +38,10 @@ Streamlit prints a local URL (usually <http://localhost:8501>) to open in your
 browser. No API key is needed. The app queries the public Open-Meteo forecast
 and elevation APIs; an internet connection is required.
 
+Use the site map in the sidebar to click a location; its coordinates populate
+the latitude and longitude fields. You can still select an example or type
+coordinates directly.
+
 ## What the current score means
 
 The dashboard combines terrain risk, weather risk, and coverage-gap risk using

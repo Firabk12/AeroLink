@@ -5,8 +5,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import pandas as pd
+import folium
 import plotly.graph_objects as go
 import streamlit as st
+from streamlit_folium import st_folium
 
 from aerolink.data import (
     DataUnavailableError,
@@ -22,6 +24,7 @@ from aerolink.model import (
     resilience_score,
     terrain_risk_score,
 )
+from aerolink.map_utils import clicked_coordinates
 from aerolink.orbital import fetch_starlink_tle, predict_starlink_visibility
 
 
@@ -47,8 +50,38 @@ if "latitude" not in st.session_state:
     st.session_state.latitude, st.session_state.longitude = DEMOS[
         "Highland clinic example"
     ]
+if "demo_location" not in st.session_state:
+    st.session_state.demo_location = "Highland clinic example"
+if "last_applied_map_click" not in st.session_state:
+    st.session_state.last_applied_map_click = None
 
 st.sidebar.header("Site")
+picker_map = folium.Map(
+    location=[st.session_state.latitude, st.session_state.longitude],
+    zoom_start=6,
+    control_scale=True,
+)
+folium.Marker(
+    [st.session_state.latitude, st.session_state.longitude],
+    tooltip="Current analysis site",
+).add_to(picker_map)
+map_result = st_folium(
+    picker_map,
+    height=260,
+    key="site_location_picker",
+    returned_objects=["last_clicked"],
+)
+selected_coordinates = clicked_coordinates(
+    map_result.get("last_clicked") if map_result else None
+)
+if (
+    selected_coordinates is not None
+    and selected_coordinates != st.session_state.last_applied_map_click
+):
+    st.session_state.latitude, st.session_state.longitude = selected_coordinates
+    st.session_state.demo_location = "Custom coordinates"
+    st.session_state.last_applied_map_click = selected_coordinates
+st.sidebar.caption("Click the map to choose a site, or enter coordinates below.")
 st.sidebar.selectbox(
     "Example location",
     list(DEMOS),
@@ -237,7 +270,14 @@ metric_columns[3].metric(
 st.subheader("Site overview")
 overview_col, radar_col = st.columns([1, 1])
 with overview_col:
-    st.map(pd.DataFrame({"latitude": [latitude], "longitude": [longitude]}), zoom=11)
+    overview_map = folium.Map(location=[latitude, longitude], zoom_start=11)
+    folium.Marker([latitude, longitude], tooltip=site.name).add_to(overview_map)
+    st_folium(
+        overview_map,
+        height=350,
+        key="site_overview_map",
+        returned_objects=[],
+    )
     st.caption(f"{site.name} · {latitude:.4f}, {longitude:.4f} · {generated_at}")
 with radar_col:
     radar = go.Figure()
