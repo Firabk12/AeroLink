@@ -1,0 +1,265 @@
+"""Streamlit dashboard for the first AeroLink planning milestone."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from aerolink.data import (
+    DataUnavailableError,
+    Site,
+    fetch_forecast,
+    fetch_terrain_profiles,
+    terrain_candidates,
+)
+from aerolink.model import (
+    COVERAGE_GAP_PLACEHOLDER,
+    classify_resilience,
+    rain_weather_risk,
+    resilience_score,
+    terrain_risk_score,
+)
+
+
+st.set_page_config(page_title="AeroLink", layout="wide")
+st.title("AeroLink")
+st.caption("Terrain- and weather-aware LEO connectivity planning")
+
+DEMOS = {
+    "Highland clinic example": (27.7172, 85.3240),
+    "Flat agricultural plain": (41.8781, -93.0977),
+    "Coastal response base": (14.5995, 120.9842),
+    "Custom coordinates": (27.7172, 85.3240),
+}
+
+
+def set_demo_coordinates() -> None:
+    latitude, longitude = DEMOS[st.session_state.demo_location]
+    st.session_state.latitude = latitude
+    st.session_state.longitude = longitude
+
+
+if "latitude" not in st.session_state:
+    st.session_state.latitude, st.session_state.longitude = DEMOS[
+        "Highland clinic example"
+    ]
+
+st.sidebar.header("Site")
+st.sidebar.selectbox(
+    "Example location",
+    list(DEMOS),
+    key="demo_location",
+    on_change=set_demo_coordinates,
+)
+latitude = st.sidebar.number_input(
+    "Latitude", min_value=-90.0, max_value=90.0, step=0.0001, format="%.4f", key="latitude"
+)
+longitude = st.sidebar.number_input(
+    "Longitude",
+    min_value=-180.0,
+    max_value=180.0,
+    step=0.0001,
+    format="%.4f",
+    key="longitude",
+)
+site_name = st.sidebar.text_input("Site name", value="Planning site")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def cached_forecast(lat: float, lon: float) -> dict:
+    return fetch_forecast(lat, lon)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def cached_terrain(lat: float, lon: float, name: str) -> dict:
+    return fetch_terrain_profiles(terrain_candidates(Site(name, lat, lon)))
+
+
+site = Site(site_name.strip() or "Planning site", latitude, longitude)
+try:
+    with st.spinner("Loading live weather and terrain data..."):
+        forecast = cached_forecast(site.latitude, site.longitude)
+        profiles = cached_terrain(site.latitude, site.longitude, site.name)
+except DataUnavailableError as exc:
+    st.error(str(exc))
+    st.info("Check your internet connection and try again. The public data sources may be temporarily unavailable.")
+    st.stop()
+
+center_profile = profiles["Center"]
+terrain_risk = terrain_risk_score(center_profile["horizon_angles_deg"])
+hourly = forecast["hourly"]
+generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+rows = []
+for index, forecast_time in enumerate(hourly["time"]):
+    weather_risk = rain_weather_risk(
+        float(hourly["precipitation"][index] or 0.0),
+        float(hourly["cloud_cover"][index] or 0.0),
+    )
+    score = resilience_score(terrain_risk, weather_risk)
+    rows.append(
+        {
+            "time_utc": forecast_time,
+            "precipitation_mm": float(hourly["precipitation"][index] or 0.0),
+            "cloud_cover_pct": float(hourly["cloud_cover"][index] or 0.0),
+            "terrain_risk": terrain_risk,
+            "weather_risk": weather_risk,
+            "coverage_gap_risk": COVERAGE_GAP_PLACEHOLDER,
+            "resilience_score": score,
+            "risk_level": classify_resilience(score),
+        }
+    )
+predictions = pd.DataFrame(rows)
+predictions["time_utc"] = pd.to_datetime(predictions["time_utc"], utc=True)
+now = pd.Timestamp.now(tz="UTC")
+next_24h = predictions[
+    (predictions["time_utc"] >= now)
+    & (predictions["time_utc"] < now + pd.Timedelta(hours=24))
+]
+if next_24h.empty:
+    st.error("The weather source returned no forecast hours in the next 24 hours.")
+    st.stop()
+current = next_24h.iloc[0]
+
+st.warning(
+    "Early planning estimate only: live orbital passes are not yet modeled. "
+    "The coverage-gap component is held at 50/100 (neutral placeholder); "
+    "this dashboard does not guarantee satellite availability."
+)
+
+metric_columns = st.columns(4)
+metric_columns[0].metric(
+    "Resilience score",
+    f"{current['resilience_score']:.0f}/100",
+    f"{current['risk_level']} risk",
+)
+metric_columns[1].metric("Terrain risk", f"{terrain_risk:.0f}/100")
+metric_columns[2].metric("Weather risk now", f"{current['weather_risk']:.0f}/100")
+metric_columns[3].metric("Coverage-gap risk", "50/100", "orbital model pending")
+
+st.subheader("Site overview")
+overview_col, radar_col = st.columns([1, 1])
+with overview_col:
+    st.map(pd.DataFrame({"latitude": [latitude], "longitude": [longitude]}), zoom=11)
+    st.caption(f"{site.name} · {latitude:.4f}, {longitude:.4f} · {generated_at}")
+with radar_col:
+    radar = go.Figure()
+    radar.add_trace(
+        go.Scatterpolar(
+            r=center_profile["horizon_angles_deg"],
+            theta=center_profile["azimuths"],
+            fill="toself",
+            name="Terrain horizon",
+            line_color="#45b8ac",
+        )
+    )
+    radar.update_layout(
+        title="Terrain obstruction horizon",
+        polar={
+            "radialaxis": {"range": [0, 60], "title": "Elevation angle (°)"},
+            "angularaxis": {"direction": "clockwise", "rotation": 90},
+        },
+        height=390,
+        margin={"l": 35, "r": 35, "t": 55, "b": 35},
+        showlegend=False,
+    )
+    st.plotly_chart(radar, use_container_width=True)
+    st.caption("Elevation samples: 12 azimuths × 3 distances (250 m, 750 m, 1.5 km).")
+
+st.subheader("Connectivity-risk timeline")
+window_columns = st.columns(2)
+lowest_window = next_24h.loc[next_24h["resilience_score"].idxmin()]
+highest_window = next_24h.loc[next_24h["resilience_score"].idxmax()]
+window_columns[0].metric(
+    "Highest-risk hour",
+    lowest_window["time_utc"].strftime("%H:%M UTC"),
+    f"{lowest_window['risk_level']} · resilience {lowest_window['resilience_score']:.0f}",
+)
+window_columns[1].metric(
+    "Lowest-risk hour",
+    highest_window["time_utc"].strftime("%H:%M UTC"),
+    f"{highest_window['risk_level']} · resilience {highest_window['resilience_score']:.0f}",
+)
+severe_hours = next_24h[next_24h["risk_level"] == "Severe"]
+if not severe_hours.empty:
+    severe_times = ", ".join(
+        timestamp.strftime("%H:%M UTC") for timestamp in severe_hours["time_utc"]
+    )
+    st.warning(f"Severe-risk forecast hours: {severe_times}")
+
+timeline_col, week_col = st.columns([1, 1])
+with timeline_col:
+    st.markdown("**Next 24 hours**")
+    chart_24h = go.Figure()
+    chart_24h.add_trace(
+        go.Scatter(
+            x=next_24h["time_utc"],
+            y=next_24h["resilience_score"],
+            mode="lines",
+            fill="tozeroy",
+            line={"color": "#45b8ac"},
+            name="Resilience",
+            hovertemplate="%{x|%H:%M UTC}<br>Resilience %{y:.0f}/100<extra></extra>",
+        )
+    )
+    chart_24h.update_yaxes(range=[0, 100], title="Resilience (higher is better)")
+    chart_24h.update_layout(height=300, margin={"l": 20, "r": 20, "t": 20, "b": 20})
+    st.plotly_chart(chart_24h, use_container_width=True)
+with week_col:
+    st.markdown("**Seven-day view**")
+    daily = predictions.assign(
+        day=predictions["time_utc"].dt.strftime("%a %d"),
+    ).groupby("day", sort=False)["resilience_score"].mean()
+    daily_chart = go.Figure(
+        go.Bar(x=daily.index, y=daily.values, marker_color="#45b8ac")
+    )
+    daily_chart.update_yaxes(range=[0, 100], title="Average resilience (0-100)")
+    daily_chart.update_layout(height=300, margin={"l": 20, "r": 20, "t": 20, "b": 20})
+    st.plotly_chart(daily_chart, use_container_width=True)
+    st.caption("Forecast weather is live; terrain and coverage-gap assumptions are held constant.")
+
+st.subheader("Placement comparison")
+placement_rows = []
+for candidate in terrain_candidates(site):
+    profile = profiles[candidate.name]
+    risk = terrain_risk_score(profile["horizon_angles_deg"])
+    candidate_score = resilience_score(risk, float(current["weather_risk"]))
+    placement_rows.append(
+        {
+            "Placement": candidate.name,
+            "Coordinates": f"{candidate.latitude:.5f}, {candidate.longitude:.5f}",
+            "Terrain risk": risk,
+            "Weather risk": float(current["weather_risk"]),
+            "Resilience score": candidate_score,
+            "Risk reduction vs center": round(terrain_risk - risk, 1),
+        }
+    )
+placements = pd.DataFrame(placement_rows).sort_values(
+    ["Resilience score", "Terrain risk"], ascending=[False, True]
+)
+st.dataframe(placements, hide_index=True, use_container_width=True)
+recommended = placements.iloc[0]
+st.info(
+    f"Best sampled placement: **{recommended['Placement']}** "
+    f"({recommended['Coordinates']}). The comparison reflects terrain only; "
+    "it does not account for property boundaries, obstructions, or orbital passes."
+)
+
+st.subheader("Export")
+export = predictions.copy()
+export.insert(0, "site_name", site.name)
+export.insert(1, "latitude", latitude)
+export.insert(2, "longitude", longitude)
+export.insert(3, "generated_at_utc", generated_at)
+export["model_assumptions"] = (
+    "coverage gap fixed at 50/100; weather attenuation is a Ka-inspired heuristic; "
+    "terrain uses 12 azimuths at 250m, 750m, 1500m"
+)
+st.download_button(
+    "Download seven-day CSV",
+    data=export.to_csv(index=False).encode("utf-8"),
+    file_name="aerolink-risk-forecast.csv",
+    mime="text/csv",
+)
