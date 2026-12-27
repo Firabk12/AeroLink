@@ -491,6 +491,7 @@ def summarize_visible_tracks(
     covered = [False] * len(sample_times)
     satellite_counts = [0] * len(sample_times)
     passes: list[dict[str, Any]] = []
+    path_candidates: list[dict[str, Any]] = []
     interval = timedelta(minutes=sample_interval_minutes)
 
     for track in satellite_tracks:
@@ -509,6 +510,36 @@ def summarize_visible_tracks(
             )
             for elevation, azimuth in zip(elevations, azimuths, strict=True)
         ]
+        peak_elevation = max(elevations)
+        if peak_elevation >= minimum_elevation_deg and (
+            len(path_candidates) < 12
+            or peak_elevation > path_candidates[-1]["peak_elevation_deg"]
+        ):
+            path_candidates.append(
+                {
+                    "satellite": track["name"],
+                    "peak_elevation_deg": round(peak_elevation, 1),
+                    "times_utc": [timestamp.isoformat() for timestamp in sample_times],
+                    "azimuths_deg": [
+                        round(azimuth % 360.0, 1) if isfinite(azimuth) else None
+                        for azimuth in azimuths
+                    ],
+                    "visible_elevations_deg": [
+                        round(elevation, 1) if is_visible else None
+                        for elevation, is_visible in zip(elevations, visible, strict=True)
+                    ],
+                    "obstructed_elevations_deg": [
+                        round(elevation, 1)
+                        if elevation >= minimum_elevation_deg and not is_visible
+                        else None
+                        for elevation, is_visible in zip(elevations, visible, strict=True)
+                    ],
+                }
+            )
+            path_candidates.sort(
+                key=lambda path: path["peak_elevation_deg"], reverse=True
+            )
+            del path_candidates[12:]
         for index, is_visible in enumerate(visible):
             if is_visible:
                 covered[index] = True
@@ -559,7 +590,11 @@ def summarize_visible_tracks(
         }
         for hour, counts in sorted(hourly.items())
     ]
-    return {"hourly": hourly_summary, "passes": passes}
+    return {
+        "hourly": hourly_summary,
+        "passes": passes,
+        "tracks": path_candidates,
+    }
 
 
 def predict_starlink_visibility(

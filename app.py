@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import pandas as pd
 import folium
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 from streamlit_folium import st_folium
 
@@ -174,7 +175,8 @@ with st.expander("About AeroLink · quick start · how to read this dashboard", 
 
             1. Pick an Ethiopian city, click the sidebar map, or enter coordinates.
             2. Give the site a name and choose a Ku or Ka weather assumption.
-            3. Review the score, terrain radar, hourly risk, and placement table.
+            3. Review the score, terrain radar, satellite paths, pass windows,
+               hourly risk, and placement table.
             4. Download a CSV or printable PDF for your field notes.
             """
         )
@@ -195,6 +197,8 @@ with st.expander("About AeroLink · quick start · how to read this dashboard", 
             - Orbital passes use current orbital elements and five-minute samples
               when a feed is available; beyond the 24-hour pass window the
               coverage component uses a neutral placeholder.
+            - The terrain radar shows sampled paths for up to 12 satellites;
+              the timeline shows up to 12 strong terrain-visible pass windows.
             - Buildings, dish hardware, network scheduling, and real service
               availability are not modeled. Placement candidates share weather
               and coverage inputs; they are not separate pass predictions.
@@ -490,18 +494,76 @@ with radar_col:
             line_color="#45b8ac",
         )
     )
+    visible_legend_added = False
+    obstructed_legend_added = False
+    for track in orbital["tracks"] if orbital else []:
+        if any(elevation is not None for elevation in track["visible_elevations_deg"]):
+            radar.add_trace(
+                go.Scatterpolar(
+                    r=track["visible_elevations_deg"],
+                    theta=track["azimuths_deg"],
+                    mode="lines+markers",
+                    connectgaps=False,
+                    name="Terrain-visible path",
+                    legendgroup="visible",
+                    showlegend=not visible_legend_added,
+                    line={"color": "#38bdf8", "width": 2},
+                    marker={"size": 4},
+                    text=track["times_utc"],
+                    customdata=[track["satellite"]] * len(track["times_utc"]),
+                    hovertemplate=(
+                        "%{customdata}<br>%{text}"
+                        "<br>Azimuth %{theta:.0f}° · elevation %{r:.1f}°"
+                        "<extra></extra>"
+                    ),
+                )
+            )
+            visible_legend_added = True
+        if any(
+            elevation is not None
+            for elevation in track["obstructed_elevations_deg"]
+        ):
+            radar.add_trace(
+                go.Scatterpolar(
+                    r=track["obstructed_elevations_deg"],
+                    theta=track["azimuths_deg"],
+                    mode="lines+markers",
+                    connectgaps=False,
+                    name="Terrain-obstructed path",
+                    legendgroup="obstructed",
+                    showlegend=not obstructed_legend_added,
+                    line={"color": "#fb7185", "width": 2, "dash": "dash"},
+                    marker={"size": 4},
+                    text=track["times_utc"],
+                    customdata=[track["satellite"]] * len(track["times_utc"]),
+                    hovertemplate=(
+                        "%{customdata} · blocked by terrain"
+                        "<br>%{text}"
+                        "<br>Azimuth %{theta:.0f}° · elevation %{r:.1f}°"
+                        "<extra></extra>"
+                    ),
+                )
+            )
+            obstructed_legend_added = True
     radar.update_layout(
-        title="Terrain obstruction horizon",
+        title="Terrain horizon & predicted satellite paths",
         polar={
-            "radialaxis": {"range": [0, 60], "title": "Elevation angle (°)"},
+            "radialaxis": {"range": [0, 90], "title": "Elevation angle (°)"},
             "angularaxis": {"direction": "clockwise", "rotation": 90},
         },
-        height=390,
+        height=440,
         margin={"l": 35, "r": 35, "t": 55, "b": 35},
-        showlegend=False,
+        showlegend=bool(orbital and orbital["tracks"]),
     )
     st.plotly_chart(radar, use_container_width=True)
-    st.caption("Elevation samples: 12 azimuths × 3 distances (250 m, 750 m, 1.5 km).")
+    st.caption(
+        "Terrain is sampled in 12 directions × 3 distances. Satellite paths show "
+        "the 12 tracks with the highest sampled elevation; red dashed segments "
+        "are above 25° but hidden by the terrain horizon."
+        if orbital and orbital["tracks"]
+        else "Elevation samples: 12 azimuths × 3 distances (250 m, 750 m, 1.5 km). "
+        "Satellite paths appear when orbital data are available."
+    )
 
 st.subheader("Connectivity-risk timeline")
 window_columns = st.columns(2)
@@ -532,7 +594,14 @@ if orbital:
 timeline_col, week_col = st.columns([1, 1])
 with timeline_col:
     st.markdown("**Next 24 hours**")
-    chart_24h = go.Figure()
+    chart_24h = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.12,
+        row_heights=[0.72, 0.28],
+        subplot_titles=("Resilience forecast", "Terrain-visible pass windows"),
+    )
     chart_24h.add_trace(
         go.Scatter(
             x=next_24h["time_utc"],
@@ -542,11 +611,97 @@ with timeline_col:
             line={"color": "#45b8ac"},
             name="Resilience",
             hovertemplate="%{x|%H:%M UTC}<br>Resilience %{y:.0f}/100<extra></extra>",
-        )
+        ),
+        row=1,
+        col=1,
     )
-    chart_24h.update_yaxes(range=[0, 100], title="Resilience (higher is better)")
-    chart_24h.update_layout(height=300, margin={"l": 20, "r": 20, "t": 20, "b": 20})
+    pass_window_start = next_24h["time_utc"].min()
+    pass_window_end = next_24h["time_utc"].max() + pd.Timedelta(hours=1)
+    pass_candidates = []
+    if orbital:
+        for pass_item in orbital["passes"]:
+            start = pd.to_datetime(pass_item["start_utc"], utc=True)
+            end = pd.to_datetime(pass_item["end_utc"], utc=True)
+            if end > pass_window_start and start < pass_window_end:
+                pass_candidates.append(
+                    {
+                        **pass_item,
+                        "start": max(start, pass_window_start),
+                        "end": min(end, pass_window_end),
+                    }
+                )
+    pass_candidates.sort(
+        key=lambda pass_item: pass_item["max_elevation_deg"], reverse=True
+    )
+    displayed_passes = pass_candidates[:12]
+    if displayed_passes:
+        for pass_item in displayed_passes:
+            label = (
+                f"{pass_item['satellite']} · "
+                f"{pass_item['start'].strftime('%H:%M')}"
+            )
+            chart_24h.add_trace(
+                go.Scatter(
+                    x=[pass_item["start"], pass_item["end"]],
+                    y=[label, label],
+                    mode="lines",
+                    line={"color": "#45b8ac", "width": 8},
+                    showlegend=False,
+                    hovertemplate=(
+                        f"{pass_item['satellite']}<br>"
+                        "%{x|%H:%M UTC}<br>"
+                        f"Peak elevation {pass_item['max_elevation_deg']:.1f}°"
+                        "<extra></extra>"
+                    ),
+                ),
+                row=2,
+                col=1,
+            )
+        chart_24h.update_yaxes(
+            categoryorder="array",
+            categoryarray=[
+                f"{item['satellite']} · {item['start'].strftime('%H:%M')}"
+                for item in displayed_passes
+            ],
+            autorange="reversed",
+            title="Satellite",
+            row=2,
+            col=1,
+        )
+    else:
+        chart_24h.add_annotation(
+            text="No terrain-visible pass windows in this forecast period",
+            x=0.5,
+            y=0.5,
+            xref="paper",
+            yref="y2 domain",
+            showarrow=False,
+            font={"color": "#64748b"},
+        )
+        chart_24h.update_yaxes(visible=False, row=2, col=1)
+    chart_24h.update_yaxes(
+        range=[0, 100],
+        title="Resilience (higher is better)",
+        row=1,
+        col=1,
+    )
+    chart_24h.update_xaxes(title="Time (UTC)", row=2, col=1)
+    chart_24h.update_layout(
+        height=430,
+        margin={"l": 20, "r": 20, "t": 45, "b": 20},
+        showlegend=False,
+    )
     st.plotly_chart(chart_24h, use_container_width=True)
+    if len(pass_candidates) > len(displayed_passes):
+        st.caption(
+            f"Showing the {len(displayed_passes)} strongest pass windows by peak "
+            f"elevation out of {len(pass_candidates)} terrain-visible passes."
+        )
+    elif displayed_passes:
+        st.caption(
+            "Bars show predicted time above both the 25° minimum elevation and "
+            "the sampled terrain horizon."
+        )
 with week_col:
     st.markdown("**Seven-day view**")
     daily = predictions.assign(

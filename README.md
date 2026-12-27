@@ -59,8 +59,11 @@ validated catalog.
 A sample counts as visible only when it clears both the 25-degree
 minimum operating elevation and the sampled terrain horizon. The hourly
 coverage-gap component is the fraction of samples without any visible
-satellite. Beyond the 24-hour orbital window, that component remains the
-clearly disclosed neutral assumption of 50/100.
+satellite. The terrain radar overlays sampled satellite arcs: solid blue marks
+terrain-visible portions and dashed red marks portions hidden by the terrain
+horizon. The next-24-hour timeline also shows up to 12 of the strongest
+terrain-visible pass windows. Beyond the 24-hour orbital window, the coverage
+component remains the clearly disclosed neutral assumption of 50/100.
 
 This is a planning estimate, not a prediction or guarantee of satellite
 availability. Orbital element age and uncertainty, antenna performance, network scheduling,

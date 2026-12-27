@@ -101,6 +101,36 @@ class OrbitalTests(unittest.TestCase):
         self.assertEqual(len(result["passes"]), 1)
         self.assertEqual(result["passes"][0]["start_utc"], times[1].isoformat())
         self.assertEqual(result["passes"][0]["max_elevation_deg"], 35)
+        self.assertEqual(len(result["tracks"]), 1)
+        self.assertEqual(
+            result["tracks"][0]["visible_elevations_deg"], [None, 35, None]
+        )
+        self.assertEqual(
+            result["tracks"][0]["obstructed_elevations_deg"], [None, None, 28]
+        )
+        self.assertEqual(result["tracks"][0]["azimuths_deg"], [0, 0, 0])
+
+    def test_satellite_path_samples_are_limited_to_top_twelve_tracks(self):
+        times = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+        tracks = [
+            {
+                "name": f"SAT-{index}",
+                "elevations_deg": [25 + index],
+                "azimuths_deg": [180],
+            }
+            for index in range(15)
+        ]
+
+        result = summarize_visible_tracks(
+            times,
+            tracks,
+            [0, 90, 180, 270],
+            [0, 0, 0, 0],
+        )
+
+        self.assertEqual(len(result["tracks"]), 12)
+        self.assertEqual(result["tracks"][0]["satellite"], "SAT-14")
+        self.assertEqual(result["tracks"][-1]["satellite"], "SAT-3")
 
     def test_zenith_sample_does_not_crash_terrain_masking(self):
         times = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
