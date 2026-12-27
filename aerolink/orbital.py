@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import StringIO
-from math import floor
+from math import floor, isfinite
 from typing import Any
 
 import requests
@@ -79,9 +79,25 @@ def horizon_at_azimuth(
     horizon_azimuths_deg: list[float],
     horizon_angles_deg: list[float],
 ) -> float:
-    """Interpolate the terrain horizon, including across north (0/360 degrees)."""
+    """Interpolate terrain horizon, including north and undefined zenith azimuths.
+
+    Skyfield may report an undefined azimuth when a satellite is directly
+    overhead. In that case use the highest sampled horizon as a conservative
+    obstruction threshold.
+    """
     if len(horizon_azimuths_deg) != len(horizon_angles_deg) or not horizon_angles_deg:
         raise ValueError("Horizon azimuths and angles must have matching non-empty values.")
+    if not isfinite(azimuth_deg):
+        if any(not isfinite(angle) for angle in horizon_angles_deg):
+            raise ValueError("Terrain horizon angles must be finite.")
+        return max(horizon_angles_deg)
+    if any(
+        not isfinite(azimuth) or not isfinite(angle)
+        for azimuth, angle in zip(
+            horizon_azimuths_deg, horizon_angles_deg, strict=True
+        )
+    ):
+        raise ValueError("Terrain horizon samples must be finite.")
     points = sorted(
         (azimuth % 360.0, angle)
         for azimuth, angle in zip(
@@ -96,7 +112,10 @@ def horizon_at_azimuth(
         if left_azimuth <= target <= right_azimuth:
             fraction = (target - left_azimuth) / (right_azimuth - left_azimuth)
             return left_angle + fraction * (right_angle - left_angle)
-    raise ValueError("Unable to interpolate terrain horizon.")
+    # A single azimuth sample has no interpolation interval; use its horizon.
+    if len(points) == 1:
+        return points[0][1]
+    raise ValueError(f"Unable to interpolate terrain horizon at azimuth {target}°.")
 
 
 def summarize_visible_tracks(

@@ -34,6 +34,12 @@ class OrbitalTests(unittest.TestCase):
             10,
         )
 
+    def test_undefined_zenith_azimuth_uses_conservative_horizon(self):
+        self.assertEqual(
+            horizon_at_azimuth(float("nan"), [0, 90, 180, 270], [10, 20, 30, 40]),
+            40,
+        )
+
     def test_terrain_masks_pass_and_reports_hourly_gap(self):
         times = [
             datetime(2026, 1, 1, 0, minute=minute, tzinfo=timezone.utc)
@@ -56,6 +62,17 @@ class OrbitalTests(unittest.TestCase):
         self.assertEqual(len(result["passes"]), 1)
         self.assertEqual(result["passes"][0]["start_utc"], times[1].isoformat())
         self.assertEqual(result["passes"][0]["max_elevation_deg"], 35)
+
+    def test_zenith_sample_does_not_crash_terrain_masking(self):
+        times = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
+        result = summarize_visible_tracks(
+            times,
+            [{"name": "SAT-1", "elevations_deg": [90], "azimuths_deg": [float("nan")]}],
+            [0, 90, 180, 270],
+            [10, 20, 30, 40],
+        )
+        self.assertEqual(result["hourly"][0]["coverage_gap_risk"], 0.0)
+        self.assertEqual(len(result["passes"]), 1)
 
     def test_skyfield_propagates_a_tle_catalog(self):
         tle = (
